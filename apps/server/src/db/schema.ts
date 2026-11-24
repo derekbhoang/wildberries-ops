@@ -1,0 +1,56 @@
+import { sql } from 'drizzle-orm';
+import {
+  bigint,
+  check,
+  pgEnum,
+  pgTable,
+  primaryKey,
+  smallint,
+  text,
+  timestamp,
+} from 'drizzle-orm/pg-core';
+
+export const reviewDraftStatus = pgEnum('review_draft_status', [
+  'pending',
+  'generating',
+  'ready',
+  'failed',
+]);
+
+export const reviews = pgTable(
+  'reviews',
+  {
+    sellerId: text('seller_id').notNull(),
+    feedbackId: text('feedback_id').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+    lastSeenAt: timestamp('last_seen_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+
+    reviewText: text('review_text'),
+    pros: text('pros'),
+    cons: text('cons'),
+    rating: smallint('rating').notNull(),
+    reviewerName: text('reviewer_name'),
+    productNmId: bigint('product_nm_id', { mode: 'number' }),
+    productName: text('product_name'),
+    productSize: text('product_size'),
+    orderStatus: text('order_status'),
+
+    inputHash: text('input_hash').notNull(),
+    draftText: text('draft_text'),
+    draftStatus: reviewDraftStatus('draft_status').notNull().default('pending'),
+  },
+  (table) => [
+    primaryKey({ columns: [table.sellerId, table.feedbackId] }),
+  ],
+);
+
+export const reviewSyncState = pgTable(
+  'review_sync_state',
+  {
+    sellerId: text('seller_id').primaryKey(),
+    scannedThroughS: bigint('scanned_through_s', { mode: 'number' }).notNull(),
+    activeWindowEndS: bigint('active_window_end_s', { mode: 'number' }),
+    lastSuccessAt: timestamp('last_success_at', { withTimezone: true }),
+});

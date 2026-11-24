@@ -11,7 +11,7 @@ export const feedbackSchema = z.object({
   text: z.string().nullish(),
   pros: z.string().nullish(),
   cons: z.string().nullish(),
-  productValuation: z.number(),
+  productValuation: z.number().int(),
   createdDate: z.string(),
   productDetails: feedbackProductDetailsSchema.nullish(),
   userName: z.string().nullish(),
