@@ -37,10 +37,31 @@ export class WildberriesService {
     private readonly http: HttpClient,
   ) {}
 
-  async listUnansweredFeedbacks({
+  listUnansweredFeedbacks({
+    take,
+    skip,
+  }: { take?: number; skip?: number } = {}): Promise<FeedbacksPage> {
+    const dateTo = Math.floor(Date.now() / 1_000);
+
+    return this.listUnansweredFeedbacksInWindow({
+      dateFrom: dateTo - FEEDBACK_LOOKBACK_SECONDS,
+      dateTo,
+      take,
+      skip,
+    });
+  }
+
+  async listUnansweredFeedbacksInWindow({
+    dateFrom,
+    dateTo,
     take = 50,
     skip = 0,
-  }: { take?: number; skip?: number } = {}): Promise<FeedbacksPage> {
+  }: {
+    dateFrom: number;
+    dateTo: number;
+    take?: number;
+    skip?: number;
+  }): Promise<FeedbacksPage> {
     if (
       !Number.isInteger(take) ||
       take < 1 ||
@@ -52,8 +73,16 @@ export class WildberriesService {
       throw new BadRequestException('Invalid review pagination');
     }
 
-    const dateTo = Math.floor(Date.now() / 1_000);
-    const dateFrom = dateTo - FEEDBACK_LOOKBACK_SECONDS;
+    if (
+      !Number.isSafeInteger(dateFrom) ||
+      !Number.isSafeInteger(dateTo) ||
+      dateFrom < 0 ||
+      dateTo < dateFrom
+    ) {
+      throw new BadRequestException('Invalid review date window');
+    }
+
+    const operation = 'listUnansweredFeedbacks';
 
     try {
       const { data: body } = await this.http.get<unknown>('/api/v1/feedbacks', {
@@ -72,7 +101,7 @@ export class WildberriesService {
 
       if (!parsed.success) {
         this.logger.warn({
-          operation: 'listUnansweredFeedbacks',
+          operation,
           code: 'WB_INVALID_RESPONSE',
           issues: parsed.error.issues.map(({ path, code }) => ({ path, code })),
         });
@@ -83,9 +112,7 @@ export class WildberriesService {
 
       return parsed.data.data;
     } catch (error) {
-      this.throwAccessOrRateLimitError(error, {
-        operation: 'listUnansweredFeedbacks',
-      });
+      this.throwAccessOrRateLimitError(error, { operation });
       throw toHttpException(error);
     }
   }

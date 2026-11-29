@@ -127,6 +127,39 @@ describe('WildberriesService', () => {
     expect(url.searchParams.get('dateTo')).toBe('1795132800');
   });
 
+  it('uses the same explicit date window on successive pages', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(feedbackListTime);
+    const window = {
+      dateFrom: 1_790_000_000,
+      dateTo: 1_790_050_000,
+      take: 100,
+    };
+    fetchMock
+      .mockResolvedValueOnce(Response.json({ error: false, data: page }))
+      .mockResolvedValueOnce(Response.json({ error: false, data: page }));
+
+    await service.listUnansweredFeedbacksInWindow({ ...window, skip: 0 });
+    now.mockReturnValue(feedbackListTime + 60_000);
+    await service.listUnansweredFeedbacksInWindow({ ...window, skip: 100 });
+
+    const queries = fetchMock.mock.calls.map(([input]) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      return Object.fromEntries(url.searchParams);
+    });
+
+    const commonQuery = {
+      isAnswered: 'false',
+      take: '100',
+      order: 'dateDesc',
+      dateFrom: '1790000000',
+      dateTo: '1790050000',
+    };
+    expect(queries).toEqual([
+      { ...commonQuery, skip: '0' },
+      { ...commonQuery, skip: '100' },
+    ]);
+  });
+
   it.each([
     { take: 0 },
     { take: 101 },
