@@ -101,7 +101,7 @@ export async function commitReviewPage(
         .where(
           and(
             eq(reviewSyncState.sellerId, sellerId),
-            eq(reviewSyncState.scannedThroughS, window.dateFrom),
+            eq(reviewSyncState.scannedThroughS, window.checkpointS),
             eq(reviewSyncState.activeWindowEndS, window.dateTo),
           ),
         )
@@ -120,12 +120,14 @@ export function syncReviewPages(
   sellerId: string,
 ) {
   return withReviewSyncWindow(pool, sellerId, async (db, window) => {
+    const { dateFrom, dateTo } = window;
     let reviewsFetched = 0;
     let pagesFetched = 0;
 
     for (let skip = 0; ; skip += PAGE_SIZE) {
       const { feedbacks } = await wildberries.listUnansweredFeedbacksInWindow({
-        ...window,
+        dateFrom,
+        dateTo,
         take: PAGE_SIZE,
         skip,
       });
@@ -139,7 +141,7 @@ export function syncReviewPages(
       reviewsFetched += feedbacks.length;
       pagesFetched += 1;
 
-      if (isLastPage) return { ...window, reviewsFetched, pagesFetched };
+      if (isLastPage) return { dateFrom, dateTo, reviewsFetched, pagesFetched };
     }
   });
 }

@@ -4,9 +4,14 @@ import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Pool } from 'pg';
 import { reviewSyncState } from './schema.js';
 
-const INITIAL_LOOKBACK_S = 3 * 24 * 60 * 60;
+const MAX_SYNC_WINDOW_S = 3 * 24 * 60 * 60;
+const REVIEW_SYNC_OVERLAP_S = 10 * 60;
 
-export type ReviewSyncWindow = { dateFrom: number; dateTo: number };
+export type ReviewSyncWindow = {
+  checkpointS: number;
+  dateFrom: number;
+  dateTo: number;
+};
 
 async function openReviewSyncWindow(
   db: Pick<NodePgDatabase, 'insert'>,
@@ -17,7 +22,7 @@ async function openReviewSyncWindow(
     .insert(reviewSyncState)
     .values({
       sellerId,
-      scannedThroughS: nowS - INITIAL_LOOKBACK_S,
+      scannedThroughS: nowS - MAX_SYNC_WINDOW_S,
       activeWindowEndS: nowS,
     })
     .onConflictDoUpdate({
@@ -25,7 +30,11 @@ async function openReviewSyncWindow(
       set: {
         activeWindowEndS: sql`coalesce(
           ${reviewSyncState.activeWindowEndS},
-          excluded.active_window_end_s
+          least(
+            excluded.active_window_end_s,
+            ${reviewSyncState.scannedThroughS} +
+              ${MAX_SYNC_WINDOW_S - REVIEW_SYNC_OVERLAP_S}
+          )
         )`,
       },
       setWhere: or(
@@ -34,8 +43,9 @@ async function openReviewSyncWindow(
       ),
     })
     .returning({
-      dateFrom: reviewSyncState.scannedThroughS,
+      checkpointS: reviewSyncState.scannedThroughS,
       dateTo: reviewSyncState.activeWindowEndS,
+      lastSuccessAt: reviewSyncState.lastSuccessAt,
     });
 
   if (!row) return null;
@@ -44,7 +54,23 @@ async function openReviewSyncWindow(
     throw new Error('The review sync window has no end time.');
   }
 
-  return { dateFrom: row.dateFrom, dateTo: row.dateTo };
+  const dateFrom =
+    row.lastSuccessAt === null
+      ? row.checkpointS
+      : Math.min(
+          row.checkpointS,
+          Math.max(
+            0,
+            row.checkpointS - REVIEW_SYNC_OVERLAP_S,
+            row.dateTo - MAX_SYNC_WINDOW_S,
+          ),
+        );
+
+  return {
+    checkpointS: row.checkpointS,
+    dateFrom,
+    dateTo: row.dateTo,
+  };
 }
 
 export async function withReviewSyncWindow<T>(
