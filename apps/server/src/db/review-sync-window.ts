@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { isNotNull, lt, or, sql } from 'drizzle-orm';
+import { and, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-orm';
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Pool } from 'pg';
 import { reviewSyncState } from './schema.js';
@@ -16,18 +16,26 @@ export type ReviewSyncWindow = {
 async function openReviewSyncWindow(
   db: Pick<NodePgDatabase, 'insert'>,
   sellerId: string,
-  nowS = Math.floor(Date.now() / 1_000),
+  intervalMinutes?: number,
 ): Promise<ReviewSyncWindow | null> {
+  const nowS = Math.floor(Date.now() / 1_000);
+  const nextRunAt =
+    intervalMinutes === undefined
+      ? undefined
+      : sql`now() + make_interval(mins => ${intervalMinutes}::int)`;
+
   const [row] = await db
     .insert(reviewSyncState)
     .values({
       sellerId,
       scannedThroughS: nowS - MAX_SYNC_WINDOW_S,
       activeWindowEndS: nowS,
+      nextRunAt,
     })
     .onConflictDoUpdate({
       target: reviewSyncState.sellerId,
       set: {
+        nextRunAt,
         activeWindowEndS: sql`coalesce(
           ${reviewSyncState.activeWindowEndS},
           least(
@@ -37,9 +45,17 @@ async function openReviewSyncWindow(
           )
         )`,
       },
-      setWhere: or(
-        isNotNull(reviewSyncState.activeWindowEndS),
-        lt(reviewSyncState.scannedThroughS, nowS),
+      setWhere: and(
+        or(
+          isNotNull(reviewSyncState.activeWindowEndS),
+          lt(reviewSyncState.scannedThroughS, nowS),
+        ),
+        intervalMinutes === undefined
+          ? undefined
+          : or(
+              isNull(reviewSyncState.nextRunAt),
+              lte(reviewSyncState.nextRunAt, sql`now()`),
+            ),
       ),
     })
     .returning({
@@ -77,6 +93,7 @@ export async function withReviewSyncWindow<T>(
   pool: Pool,
   sellerId: string,
   run: (db: NodePgDatabase, window: ReviewSyncWindow) => Promise<T>,
+  intervalMinutes?: number,
 ): Promise<T | null> {
   const lockKey = createHash('sha256')
     .update('wildberries-ops:review-sync\0')
@@ -98,11 +115,12 @@ export async function withReviewSyncWindow<T>(
     );
 
     if (!rows[0]?.acquired) {
+      if (intervalMinutes !== undefined) return null;
       throw new Error('A review sync is already running for this seller.');
     }
 
     const db = drizzle({ client });
-    const window = await openReviewSyncWindow(db, sellerId);
+    const window = await openReviewSyncWindow(db, sellerId, intervalMinutes);
     if (connectionError) throw connectionError;
     if (!window) return null;
 

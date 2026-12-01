@@ -1,0 +1,1 @@
+ALTER TABLE "review_sync_state" ADD COLUMN "next_run_at" timestamp with time zone;

@@ -8,6 +8,13 @@
       "when": 1795490934245,
       "tag": "0000_review_sync",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796086621474,
+      "tag": "0001_review_sync_schedule",
+      "breakpoints": true
     }
   ]
 }

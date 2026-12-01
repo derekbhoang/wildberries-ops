@@ -15,6 +15,15 @@ export const envSchema = z.object({
     .refine((port) => port <= 65_535, portError)
     .default(3000),
   WB_API_KEY: requiredString,
+  DATABASE_URL: z.string().trim().optional(),
+  WB_SELLER_ID: z.string().trim().optional(),
+  REVIEW_SYNC_INTERVAL_MINUTES: z
+    .string()
+    .trim()
+    .regex(/^\d+$/)
+    .transform(Number)
+    .pipe(z.int32().positive())
+    .optional(),
   OPENAI_API_KEY: requiredString,
   OPENAI_REPLY_MODEL: requiredString,
 });

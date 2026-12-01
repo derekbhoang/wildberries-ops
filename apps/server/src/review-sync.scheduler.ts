@@ -1,0 +1,75 @@
+import {
+  Injectable,
+  Logger,
+  type OnApplicationShutdown,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { Cron, CronExpression } from '@nestjs/schedule';
+import { Pool } from 'pg';
+import type { Env } from './config/env.validation.js';
+import { WildberriesService } from './wildberries/wildberries.service.js';
+import { syncReviewPages } from './db/review-sync-pages.js';
+
+@Injectable()
+export class ReviewSyncScheduler implements OnApplicationShutdown {
+  private readonly logger = new Logger(ReviewSyncScheduler.name);
+  private readonly settings?: {
+    pool: Pool;
+    sellerId: string;
+    intervalMinutes: number;
+  };
+
+  constructor(
+    config: ConfigService<Env, true>,
+    private readonly wildberries: WildberriesService,
+  ) {
+    const intervalMinutes = config.get('REVIEW_SYNC_INTERVAL_MINUTES', {
+      infer: true,
+    });
+    if (intervalMinutes === undefined) return;
+
+    const connectionString = config.get('DATABASE_URL', { infer: true });
+    const sellerId = config.get('WB_SELLER_ID', { infer: true });
+    if (!connectionString || !sellerId) {
+      throw new Error(
+        'DATABASE_URL and WB_SELLER_ID are required when REVIEW_SYNC_INTERVAL_MINUTES is set.',
+      );
+    }
+
+    this.settings = {
+      pool: new Pool({ connectionString, connectionTimeoutMillis: 5_000 }),
+      sellerId,
+      intervalMinutes,
+    };
+  }
+
+    @Cron(CronExpression.EVERY_MINUTE, {
+    name: 'review-sync',
+    waitForCompletion: true,
+  })
+  async tick(): Promise<void> {
+    if (!this.settings) return;
+    const { pool, sellerId, intervalMinutes } = this.settings;
+
+    try {
+      const result = await syncReviewPages(
+        pool,
+        this.wildberries,
+        sellerId,
+        intervalMinutes,
+      );
+      if (result) {
+        this.logger.log({ operation: 'scheduledReviewSync', ...result });
+      }
+    } catch (error) {
+      this.logger.error({
+        operation: 'scheduledReviewSync',
+        errorType: error instanceof Error ? error.name : 'UnknownError',
+      });
+    }
+  }
+
+  async onApplicationShutdown(): Promise<void> {
+    await this.settings?.pool.end();
+  }
+}

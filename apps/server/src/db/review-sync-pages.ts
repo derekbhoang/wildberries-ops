@@ -118,6 +118,7 @@ export function syncReviewPages(
   pool: Pool,
   wildberries: Pick<WildberriesService, 'listUnansweredFeedbacksInWindow'>,
   sellerId: string,
+  intervalMinutes?: number,
 ) {
   return withReviewSyncWindow(pool, sellerId, async (db, window) => {
     const { dateFrom, dateTo } = window;
@@ -143,5 +144,5 @@ export function syncReviewPages(
 
       if (isLastPage) return { dateFrom, dateTo, reviewsFetched, pagesFetched };
     }
-  });
+  }, intervalMinutes);
 }

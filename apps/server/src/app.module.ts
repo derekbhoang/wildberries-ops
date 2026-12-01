@@ -1,10 +1,12 @@
 import { Module } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
+import { ScheduleModule } from '@nestjs/schedule';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
-import { ConfigModule } from '@nestjs/config';
 import { envSchema } from './config/env.validation.js';
-import { WildberriesModule } from './wildberries/wildberries.module.js';
 import { FeedbackDraftsModule } from './feedback-drafts/feedback-drafts.module.js';
+import { ReviewSyncScheduler } from './review-sync.scheduler.js';
+import { WildberriesModule } from './wildberries/wildberries.module.js';
 
 @Module({
   imports: [
@@ -14,10 +16,11 @@ import { FeedbackDraftsModule } from './feedback-drafts/feedback-drafts.module.j
       skipProcessEnv: true,
       validationSchema: envSchema,
     }),
+    ScheduleModule.forRoot(),
     WildberriesModule,
     FeedbackDraftsModule,
   ],
   controllers: [AppController],
-  providers: [AppService],
+  providers: [AppService, ReviewSyncScheduler],
 })
 export class AppModule {}

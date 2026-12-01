@@ -53,4 +53,5 @@ export const reviewSyncState = pgTable(
     scannedThroughS: bigint('scanned_through_s', { mode: 'number' }).notNull(),
     activeWindowEndS: bigint('active_window_end_s', { mode: 'number' }),
     lastSuccessAt: timestamp('last_success_at', { withTimezone: true }),
+    nextRunAt: timestamp('next_run_at', { withTimezone: true }),
 });
