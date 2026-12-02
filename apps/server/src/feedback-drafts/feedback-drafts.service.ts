@@ -13,7 +13,27 @@ import {
   type FeedbackDraft,
 } from '@wildberries-ops/contracts';
 import { WildberriesService } from '../wildberries/wildberries.service.js';
+import {
+  toReviewDraftInputs,
+  toReviewReplyContext,
+  type ReviewDraftInputs,
+} from './review-draft-inputs.js';
 import { ReviewReplyGeneratorService } from './review-reply-generator.service.js';
+
+type ReadyFeedbackDraft = FeedbackDraft & {
+  status: 'ready';
+  inputHash: string;
+};
+
+type AlreadyAnsweredFeedback = {
+  status: 'already-answered';
+  feedbackId: string;
+};
+
+export type WorkerFeedbackDraftResult =
+  | ReadyFeedbackDraft
+  | AlreadyAnsweredFeedback
+  | { status: 'review-changed'; feedbackId: string; inputs: ReviewDraftInputs };
 
 @Injectable()
 export class FeedbackDraftsService {
@@ -29,9 +49,38 @@ export class FeedbackDraftsService {
   ) {}
 
   async generate(feedbackId: string): Promise<FeedbackDraft> {
+    const result = await this.generateWithDeadline(feedbackId);
+    if (result.status === 'already-answered') {
+      throw new ConflictException({
+        code: 'FEEDBACK_ALREADY_ANSWERED',
+        message: 'A reply already exists for this review',
+      });
+    }
+
+    return { feedbackId: result.feedbackId, text: result.text };
+  }
+
+  generateForWorker(
+    feedbackId: string,
+    expectedInputHash: string,
+  ): Promise<WorkerFeedbackDraftResult> {
+    return this.generateWithDeadline(feedbackId, expectedInputHash);
+  }
+
+  private generateWithDeadline(
+    feedbackId: string,
+  ): Promise<ReadyFeedbackDraft | AlreadyAnsweredFeedback>;
+  private generateWithDeadline(
+    feedbackId: string,
+    expectedInputHash: string,
+  ): Promise<WorkerFeedbackDraftResult>;
+  private async generateWithDeadline(
+    feedbackId: string,
+    expectedInputHash?: string,
+  ): Promise<WorkerFeedbackDraftResult> {
     try {
       return await this.deadline.execute(({ signal }) =>
-        this.generateWithinDeadline(feedbackId, signal),
+        this.generateWithinDeadline(feedbackId, signal, expectedInputHash),
       );
     } catch (error) {
       // Preserve existing Wildberries and AI exceptions.
@@ -52,7 +101,8 @@ export class FeedbackDraftsService {
   private async generateWithinDeadline(
     feedbackId: string,
     signal: AbortSignal,
-  ): Promise<FeedbackDraft> {
+    expectedInputHash?: string,
+  ): Promise<WorkerFeedbackDraftResult> {
     const parsedId = feedbackIdSchema.safeParse(feedbackId);
 
     if (!parsedId.success) {
@@ -79,36 +129,19 @@ export class FeedbackDraftsService {
     }
 
     if (feedback.answer !== null) {
-      throw new ConflictException({
-        code: 'FEEDBACK_ALREADY_ANSWERED',
-        message: 'A reply already exists for this review',
-      });
+      return { status: 'already-answered', feedbackId: id };
     }
 
-    const status = feedback.orderStatus?.trim();
-    const orderStatus =
-      status === 'buyout' || status === 'rejected' || status === 'returned'
-        ? status
-        : null;
+    const inputs = toReviewDraftInputs(feedback);
+    if (
+      expectedInputHash !== undefined &&
+      inputs.inputHash !== expectedInputHash
+    ) {
+      return { status: 'review-changed', feedbackId: id, inputs };
+    }
 
     const generated = await this.generator.generate(
-      {
-        review: {
-          text: feedback.text?.trim() || null,
-          pros: feedback.pros?.trim() || null,
-          cons: feedback.cons?.trim() || null,
-          rating: feedback.productValuation,
-          userName: feedback.userName?.trim() || null,
-        },
-        product: feedback.productDetails
-          ? {
-              nmId: feedback.productDetails.nmId,
-              name: feedback.productDetails.productName?.trim() || null,
-              size: feedback.productDetails.size?.trim() || null,
-            }
-          : null,
-        orderStatus,
-      },
+      toReviewReplyContext(inputs),
       signal,
     );
 
@@ -128,8 +161,10 @@ export class FeedbackDraftsService {
     }
 
     return {
+      status: 'ready',
       feedbackId: id,
       text: parsedDraft.data.text,
+      inputHash: inputs.inputHash,
     };
   }
 }

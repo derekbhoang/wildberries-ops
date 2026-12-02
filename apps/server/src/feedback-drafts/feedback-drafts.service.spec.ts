@@ -61,7 +61,7 @@ describe('FeedbackDraftsService', () => {
   });
 
   it('returns the requested review ID and a validated, trimmed draft without publishing', async () => {
-    await expect(service.generate('  review-1  ')).resolves.toEqual({
+    await expect(service.generate('  review-1  ')).resolves.toStrictEqual({
       feedbackId: 'review-1',
       text: 'Thank you!\nWe appreciate it.',
     });
@@ -99,7 +99,7 @@ describe('FeedbackDraftsService', () => {
 
     await service.generate(feedback.id);
 
-    expect(generateReply.mock.calls[0]![0]).toEqual({
+    expect(generateReply.mock.calls[0]![0]).toStrictEqual({
       review: {
         text: 'Good coffee',
         pros: 'Fresh',
@@ -180,6 +180,21 @@ describe('FeedbackDraftsService', () => {
       });
     },
   );
+
+  it('preserves product details when the product number is zero', async () => {
+    getFeedback.mockResolvedValueOnce({
+      ...feedback,
+      productDetails: { nmId: 0, productName: '  Coffee  ', size: '  250 g  ' },
+    });
+
+    await service.generate(feedback.id);
+
+    expect(generateReply.mock.calls[0]![0].product).toStrictEqual({
+      nmId: 0,
+      name: 'Coffee',
+      size: '250 g',
+    });
+  });
 
   it.each([
     ['rejected', 'rejected'],
@@ -347,5 +362,80 @@ describe('FeedbackDraftsService', () => {
     await failure;
     expect(generateReply.mock.calls[0]![1]).toBe(getFeedback.mock.calls[0]![1]);
     expect(generateReply.mock.calls[0]![1]?.aborted).toBe(true);
+  });
+
+  describe('generateForWorker', () => {
+    // Hash persisted by review sync for the normalized feedback fixture above.
+    const inputHash =
+      'eb426076ada2ec84356f61c37722b9679f9ca546e18704b424184f0cbfc8f6c1';
+
+    it('returns a validated draft with the input hash used for generation', async () => {
+      await expect(
+        service.generateForWorker('  review-1  ', inputHash),
+      ).resolves.toStrictEqual({
+        status: 'ready',
+        feedbackId: feedback.id,
+        text: 'Thank you!\nWe appreciate it.',
+        inputHash,
+      });
+      expect(getFeedback).toHaveBeenCalledExactlyOnceWith(
+        feedback.id,
+        expect.any(AbortSignal),
+      );
+      expect(generateReply).toHaveBeenCalledTimes(1);
+      expect(generateReply.mock.calls[0]![1]).toBe(
+        getFeedback.mock.calls[0]![1],
+      );
+    });
+
+    it('returns the latest normalized inputs when the stored hash is stale', async () => {
+      await expect(
+        service.generateForWorker(feedback.id, '0'.repeat(64)),
+      ).resolves.toStrictEqual({
+        status: 'review-changed',
+        feedbackId: feedback.id,
+        inputs: {
+          reviewText: 'Good coffee',
+          pros: 'Fresh',
+          cons: null,
+          rating: 4,
+          reviewerName: 'Anna',
+          productNmId: 123,
+          productName: 'Coffee',
+          productSize: '250 g',
+          orderStatus: 'buyout',
+          inputHash,
+        },
+      });
+      expect(generateReply).not.toHaveBeenCalled();
+    });
+
+    it('reports an existing reply even if the stored hash is stale', async () => {
+      getFeedback.mockResolvedValueOnce({
+        ...feedback,
+        answer: { text: 'Existing reply', state: 'published' },
+      });
+
+      await expect(
+        service.generateForWorker(feedback.id, '0'.repeat(64)),
+      ).resolves.toStrictEqual({
+        status: 'already-answered',
+        feedbackId: feedback.id,
+      });
+      expect(generateReply).not.toHaveBeenCalled();
+    });
+
+    it('passes Wildberries cooldown metadata through to the worker', async () => {
+      const rateLimit = new ServiceUnavailableException({
+        code: 'WB_RATE_LIMITED',
+        retryAfterSeconds: 12,
+      });
+      getFeedback.mockRejectedValueOnce(rateLimit);
+
+      await expect(
+        service.generateForWorker(feedback.id, inputHash),
+      ).rejects.toBe(rateLimit);
+      expect(generateReply).not.toHaveBeenCalled();
+    });
   });
 });

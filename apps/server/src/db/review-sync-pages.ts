@@ -1,8 +1,8 @@
-import { createHash } from 'node:crypto';
 import { feedbackIdSchema, type Feedback } from '@wildberries-ops/contracts';
 import { and, eq, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Pool } from 'pg';
+import { toReviewDraftInputs } from '../feedback-drafts/review-draft-inputs.js';
 import type { WildberriesService } from '../wildberries/wildberries.service.js';
 import {
   withReviewSyncWindow,
@@ -19,28 +19,11 @@ function toReviewRow(sellerId: string, feedback: Feedback) {
     throw new Error(`Invalid creation date for review ${feedbackId}.`);
   }
 
-  const status = feedback.orderStatus?.trim();
-  const inputs = {
-    reviewText: feedback.text?.trim() || null,
-    pros: feedback.pros?.trim() || null,
-    cons: feedback.cons?.trim() || null,
-    rating: feedback.productValuation,
-    reviewerName: feedback.userName?.trim() || null,
-    productNmId: feedback.productDetails?.nmId ?? null,
-    productName: feedback.productDetails?.productName?.trim() || null,
-    productSize: feedback.productDetails?.size?.trim() || null,
-    orderStatus:
-      status === 'buyout' || status === 'rejected' || status === 'returned'
-        ? status
-        : null,
-  };
-
   return {
     sellerId,
     feedbackId,
     createdAt,
-    ...inputs,
-    inputHash: createHash('sha256').update(JSON.stringify(inputs)).digest('hex'),
+    ...toReviewDraftInputs(feedback),
   };
 }
 
