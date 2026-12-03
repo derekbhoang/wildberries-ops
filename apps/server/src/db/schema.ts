@@ -2,12 +2,14 @@ import { sql } from 'drizzle-orm';
 import {
   bigint,
   check,
+  integer,
   pgEnum,
   pgTable,
   primaryKey,
   smallint,
   text,
   timestamp,
+  uuid,
 } from 'drizzle-orm/pg-core';
 
 export const reviewDraftStatus = pgEnum('review_draft_status', [
@@ -15,6 +17,7 @@ export const reviewDraftStatus = pgEnum('review_draft_status', [
   'generating',
   'ready',
   'failed',
+  'skipped',
 ]);
 
 export const reviews = pgTable(
@@ -40,6 +43,14 @@ export const reviews = pgTable(
     inputHash: text('input_hash').notNull(),
     draftText: text('draft_text'),
     draftStatus: reviewDraftStatus('draft_status').notNull().default('pending'),
+    draftLeaseToken: uuid('draft_lease_token'),
+    draftLeaseExpiresAt: timestamp('draft_lease_expires_at', {
+      withTimezone: true,
+    }),
+    draftAttempts: integer('draft_attempts').notNull().default(0),
+    draftNextAttemptAt: timestamp('draft_next_attempt_at', {
+      withTimezone: true,
+    }),
   },
   (table) => [
     primaryKey({ columns: [table.sellerId, table.feedbackId] }),

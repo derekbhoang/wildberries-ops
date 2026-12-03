@@ -69,6 +69,18 @@ export async function commitReviewPage(
             draftStatus: sql`
               case when ${inputsChanged} then 'pending' else ${reviews.draftStatus} end
             `,
+            draftLeaseToken: sql`
+              case when ${inputsChanged} then null else ${reviews.draftLeaseToken} end
+            `,
+            draftLeaseExpiresAt: sql`
+              case when ${inputsChanged} then null else ${reviews.draftLeaseExpiresAt} end
+            `,
+            draftAttempts: sql`
+              case when ${inputsChanged} then 0 else ${reviews.draftAttempts} end
+            `,
+            draftNextAttemptAt: sql`
+              case when ${inputsChanged} then null else ${reviews.draftNextAttemptAt} end
+            `,
           },
         });
     }

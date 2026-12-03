@@ -15,6 +15,13 @@
       "when": 1796086621474,
       "tag": "0001_review_sync_schedule",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796271522205,
+      "tag": "0002_review_draft_leases",
+      "breakpoints": true
     }
   ]
 }
