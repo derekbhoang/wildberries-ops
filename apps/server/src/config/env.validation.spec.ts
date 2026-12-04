@@ -16,7 +16,11 @@ describe('envSchema', () => {
         OPENAI_REPLY_MODEL: '  test-model  ',
         UNRELATED: 'ignored',
       }),
-    ).toEqual({ ...env, PORT: 3000 });
+    ).toEqual({
+      ...env,
+      PORT: 3000,
+      REVIEW_DRAFT_WORKER_ENABLED: false,
+    });
   });
 
   it.each(['WB_API_KEY', 'OPENAI_API_KEY', 'OPENAI_REPLY_MODEL'])(

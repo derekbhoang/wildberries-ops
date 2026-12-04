@@ -6,6 +6,7 @@ import type { Env } from '../config/env.validation.js';
 import { WildberriesModule } from '../wildberries/wildberries.module.js';
 import { FeedbackDraftsController } from './feedback-drafts.controller.js';
 import { FeedbackDraftsService } from './feedback-drafts.service.js';
+import { ReviewDraftWorker } from './review-draft-worker.js';
 import { ReviewReplyGeneratorService } from './review-reply-generator.service.js';
 import { ThrottlerModule } from '@nestjs/throttler';
 
@@ -40,6 +41,6 @@ import { ThrottlerModule } from '@nestjs/throttler';
     }),
   ],
   controllers: [FeedbackDraftsController],
-  providers: [FeedbackDraftsService, ReviewReplyGeneratorService],
+  providers: [FeedbackDraftsService, ReviewReplyGeneratorService, ReviewDraftWorker],
 })
 export class FeedbackDraftsModule {}

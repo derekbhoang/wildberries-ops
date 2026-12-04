@@ -24,6 +24,10 @@ export const envSchema = z.object({
     .transform(Number)
     .pipe(z.int32().positive())
     .optional(),
+  REVIEW_DRAFT_WORKER_ENABLED: z
+    .enum(['true', 'false'])
+    .transform((value) => value === 'true')
+    .default(false),
   OPENAI_API_KEY: requiredString,
   OPENAI_REPLY_MODEL: requiredString,
 });

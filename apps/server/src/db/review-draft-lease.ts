@@ -130,9 +130,13 @@ export function releaseReviewDraft(
   db: DraftDb,
   claim: DraftClaim,
   retryAt: Date | null,
+  { refundAttempt = false }: { refundAttempt?: boolean } = {},
 ): Promise<boolean> {
   return updateClaimedReview(db, claim, {
     draftStatus: retryAt === null ? 'failed' : 'pending',
     draftNextAttemptAt: retryAt,
+    ...(refundAttempt && {
+      draftAttempts: sql`${reviews.draftAttempts} - 1`,
+    }),
   });
 }
