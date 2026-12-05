@@ -160,6 +160,22 @@ describe('WildberriesService', () => {
     ]);
   });
 
+  it('accepts the Wildberries page limit for an internal review window', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({ error: false, data: page }));
+
+    await expect(
+      service.listUnansweredFeedbacksInWindow({
+        dateFrom: 1_790_000_000,
+        dateTo: 1_790_000_001,
+        take: 5_000,
+      }),
+    ).resolves.toEqual(page);
+
+    const [input] = fetchMock.mock.calls[0]!;
+    const url = new URL(input instanceof Request ? input.url : input);
+    expect(url.searchParams.get('take')).toBe('5000');
+  });
+
   it.each([
     { take: 0 },
     { take: 101 },

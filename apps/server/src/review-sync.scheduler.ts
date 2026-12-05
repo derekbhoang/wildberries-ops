@@ -1,14 +1,13 @@
-import {
-  Injectable,
-  Logger,
-  type OnApplicationShutdown,
-} from '@nestjs/common';
+import { Injectable, Logger, type OnApplicationShutdown } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { Pool } from 'pg';
 import type { Env } from './config/env.validation.js';
 import { WildberriesService } from './wildberries/wildberries.service.js';
-import { syncReviewPages } from './db/review-sync-pages.js';
+import {
+  ReviewSyncRangeOverflowError,
+  syncReviewPages,
+} from './db/review-sync-pages.js';
 import { WildberriesFeedbackCooldownError } from './db/wildberries-feedback-cooldown.js';
 
 @Injectable()
@@ -67,6 +66,15 @@ export class ReviewSyncScheduler implements OnApplicationShutdown {
         this.logger.debug({
           operation: 'scheduledReviewSyncDeferred',
           retryNotBefore: error.retryNotBefore,
+        });
+        return;
+      }
+      if (error instanceof ReviewSyncRangeOverflowError) {
+        this.logger.error({
+          operation: 'scheduledReviewSync',
+          code: 'REVIEW_SYNC_RANGE_OVERFLOW',
+          message: error.message,
+          ...error.range,
         });
         return;
       }

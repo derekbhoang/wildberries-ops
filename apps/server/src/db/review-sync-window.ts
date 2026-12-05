@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { and, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-orm';
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Pool } from 'pg';
-import { reviewSyncState } from './schema.js';
+import { reviewSyncState, type ReviewSyncRange } from './schema.js';
 import { checkWildberriesFeedbackCooldown } from './wildberries-feedback-cooldown.js';
 
 const MAX_SYNC_WINDOW_S = 3 * 24 * 60 * 60;
@@ -12,6 +12,7 @@ export type ReviewSyncWindow = {
   checkpointS: number;
   dateFrom: number;
   dateTo: number;
+  pendingRanges: ReviewSyncRange[] | null;
 };
 
 async function openReviewSyncWindow(
@@ -62,6 +63,7 @@ async function openReviewSyncWindow(
     .returning({
       checkpointS: reviewSyncState.scannedThroughS,
       dateTo: reviewSyncState.activeWindowEndS,
+      pendingRanges: reviewSyncState.pendingRanges,
       lastSuccessAt: reviewSyncState.lastSuccessAt,
     });
 
@@ -87,6 +89,11 @@ async function openReviewSyncWindow(
     checkpointS: row.checkpointS,
     dateFrom,
     dateTo: row.dateTo,
+    // Match the active window in case an older worker completed a previous one.
+    pendingRanges:
+      row.pendingRanges?.at(-1)?.dateTo === row.dateTo
+        ? row.pendingRanges
+        : null,
   };
 }
 

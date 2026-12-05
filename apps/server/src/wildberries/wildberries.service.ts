@@ -27,6 +27,7 @@ import {
 } from '@wildberries-ops/contracts';
 
 const FEEDBACK_LOOKBACK_SECONDS = 3 * 24 * 60 * 60;
+export const WILDBERRIES_FEEDBACK_MAX_TAKE = 5_000;
 
 @Injectable()
 export class WildberriesService {
@@ -37,10 +38,14 @@ export class WildberriesService {
     private readonly http: HttpClient,
   ) {}
 
-  listUnansweredFeedbacks({
-    take,
+  async listUnansweredFeedbacks({
+    take = 50,
     skip,
   }: { take?: number; skip?: number } = {}): Promise<FeedbacksPage> {
+    if (take > 100) {
+      throw new BadRequestException('Invalid review pagination');
+    }
+
     const dateTo = Math.floor(Date.now() / 1_000);
 
     return this.listUnansweredFeedbacksInWindow({
@@ -65,7 +70,7 @@ export class WildberriesService {
     if (
       !Number.isInteger(take) ||
       take < 1 ||
-      take > 100 ||
+      take > WILDBERRIES_FEEDBACK_MAX_TAKE ||
       !Number.isInteger(skip) ||
       skip < 0 ||
       skip > 199_990

@@ -1,6 +1,7 @@
 import {
   bigint,
   integer,
+  jsonb,
   pgEnum,
   pgTable,
   primaryKey,
@@ -55,12 +56,19 @@ export const reviews = pgTable(
   ],
 );
 
+export type ReviewSyncRange = {
+  dateFrom: number;
+  dateTo: number;
+  take: number;
+};
+
 export const reviewSyncState = pgTable(
   'review_sync_state',
   {
     sellerId: text('seller_id').primaryKey(),
     scannedThroughS: bigint('scanned_through_s', { mode: 'number' }).notNull(),
     activeWindowEndS: bigint('active_window_end_s', { mode: 'number' }),
+    pendingRanges: jsonb('pending_ranges').$type<ReviewSyncRange[]>(),
     lastSuccessAt: timestamp('last_success_at', { withTimezone: true }),
     nextRunAt: timestamp('next_run_at', { withTimezone: true }),
 });

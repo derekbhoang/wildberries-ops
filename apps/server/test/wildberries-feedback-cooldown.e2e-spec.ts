@@ -2,13 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import type { Feedback } from '@wildberries-ops/contracts';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Pool } from 'pg';
 import type { Env } from '../src/config/env.validation.js';
 import {
-  commitReviewPage,
+  ReviewSyncRangeOverflowError,
   syncReviewPages,
+  upsertReviewsInRange,
 } from '../src/db/review-sync-pages.js';
 import {
   withWildberriesFeedbackCooldown,
@@ -16,6 +18,7 @@ import {
 } from '../src/db/wildberries-feedback-cooldown.js';
 import type { FeedbackDraftsService } from '../src/feedback-drafts/feedback-drafts.service.js';
 import { ReviewDraftWorker } from '../src/feedback-drafts/review-draft-worker.js';
+import type { WildberriesService } from '../src/wildberries/wildberries.service.js';
 
 const testDatabaseUrl = process.env.WB_TEST_DATABASE_URL;
 const migrationsFolder = fileURLToPath(new URL('../drizzle', import.meta.url));
@@ -27,7 +30,7 @@ function rateLimited(retryAfterSeconds?: number) {
   });
 }
 
-describe.skipIf(!testDatabaseUrl)('Wildberries feedback cooldown', () => {
+describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
   let pool: Pool;
 
   beforeAll(async () => {
@@ -39,6 +42,111 @@ describe.skipIf(!testDatabaseUrl)('Wildberries feedback cooldown', () => {
   afterAll(async () => {
     await pool?.end();
   });
+
+  it('preserves reviews at the split boundary when an earlier review is answered', async () => {
+    const sellerId = randomUUID();
+    const from = 1_790_000_000;
+    const to = from + 100;
+    const midpoint = from + 50;
+    await pool.query(
+      'insert into review_sync_state (seller_id, scanned_through_s, active_window_end_s) values ($1, $2, $3)',
+      [sellerId, from, to],
+    );
+    const review = (id: string, createdAtMs: number): Feedback => ({
+      id,
+      productValuation: 5,
+      createdDate: new Date(createdAtMs).toISOString(),
+    });
+    const items = [
+      review('older', (from + 1) * 1_000),
+      review('boundary', midpoint * 1_000),
+      ...Array.from({ length: 100 }, (_, index) =>
+        review(
+          `recent-${index}`,
+          (midpoint + (index < 40 ? -1 : 1)) * 1_000 + index,
+        ),
+      ),
+    ];
+    let unanswered = items;
+    const listUnansweredFeedbacksInWindow = vi.fn<
+      WildberriesService['listUnansweredFeedbacksInWindow']
+    >(async ({ dateFrom, dateTo, take = 50, skip = 0 }) => {
+      const feedbacks = unanswered
+        .filter(({ createdDate }) => {
+          const seconds = Date.parse(createdDate) / 1_000;
+          return seconds > dateFrom && seconds < dateTo;
+        })
+        .sort((a, b) => Date.parse(b.createdDate) - Date.parse(a.createdDate))
+        .slice(skip, skip + take);
+      unanswered = items.filter(({ id }) => id !== 'recent-99');
+      return {
+        countUnanswered: unanswered.length,
+        countArchive: 1,
+        feedbacks,
+      };
+    });
+
+    await syncReviewPages(pool, { listUnansweredFeedbacksInWindow }, sellerId);
+
+    const { rows } = await pool.query<{ feedback_id: string }>(
+      'select feedback_id from reviews where seller_id = $1',
+      [sellerId],
+    );
+    expect(rows.map(({ feedback_id }) => feedback_id).sort()).toEqual(
+      unanswered.map(({ id }) => id).sort(),
+    );
+    expect(
+      listUnansweredFeedbacksInWindow.mock.calls.map(([query]) => query.skip),
+    ).toEqual([0, 0, 0]);
+  });
+
+  it.each([4_999, 5_000])(
+    'handles a one-second range with %i reviews',
+    async (count) => {
+      const sellerId = randomUUID();
+      const from = 1_790_000_000;
+      await pool.query(
+        'insert into review_sync_state (seller_id, scanned_through_s, active_window_end_s) values ($1, $2, $3)',
+        [sellerId, from, from + 1],
+      );
+      const items = Array.from({ length: count }, (_, index) => ({
+        id: `review-${index}`,
+        productValuation: 5,
+        createdDate: new Date(from * 1_000 + 10).toISOString(),
+      }));
+      const listUnansweredFeedbacksInWindow = vi.fn<
+        WildberriesService['listUnansweredFeedbacksInWindow']
+      >(async ({ take = 50 }) => ({
+        countUnanswered: count,
+        countArchive: 0,
+        feedbacks: items.slice(0, take),
+      }));
+      const sync = syncReviewPages(
+        pool,
+        { listUnansweredFeedbacksInWindow },
+        sellerId,
+      );
+
+      if (count < 5_000) {
+        await expect(sync).resolves.toMatchObject({ reviewsFetched: count });
+      } else {
+        await expect(sync).rejects.toBeInstanceOf(ReviewSyncRangeOverflowError);
+        const { rows } = await pool.query(
+          'select scanned_through_s, active_window_end_s, pending_ranges from review_sync_state where seller_id = $1',
+          [sellerId],
+        );
+        expect(rows[0]).toEqual({
+          scanned_through_s: String(from),
+          active_window_end_s: String(from + 1),
+          pending_ranges: [{ dateFrom: from, dateTo: from + 1, take: 5_000 }],
+        });
+      }
+      expect(listUnansweredFeedbacksInWindow.mock.calls).toEqual([
+        [{ dateFrom: from - 1, dateTo: from + 1, skip: 0, take: 100 }],
+        [{ dateFrom: from - 1, dateTo: from + 1, skip: 0, take: 5_000 }],
+      ]);
+    },
+  );
 
   it('keeps an interrupted window and defers a new client until the retry deadline', async () => {
     const sellerId = randomUUID();
@@ -55,6 +163,11 @@ describe.skipIf(!testDatabaseUrl)('Wildberries feedback cooldown', () => {
           countArchive: 0,
           feedbacks,
         })
+        .mockResolvedValueOnce({
+          countUnanswered: 0,
+          countArchive: 0,
+          feedbacks: [],
+        })
         .mockRejectedValueOnce(rateLimited(180)),
     };
 
@@ -65,17 +178,18 @@ describe.skipIf(!testDatabaseUrl)('Wildberries feedback cooldown', () => {
       retryNotBefore: expect.any(Date),
     });
     expect(wildberries.listUnansweredFeedbacksInWindow).toHaveBeenCalledTimes(
-      2,
+      3,
     );
 
     const readCheckpoint = async (client: Pool) => {
       const { rows } = await client.query<{
         scanned_through_s: string;
         active_window_end_s: string | null;
+        pending_ranges: unknown[];
         last_success_at: Date | null;
         next_run_at: Date | null;
       }>(
-        'select scanned_through_s, active_window_end_s, last_success_at, next_run_at from review_sync_state where seller_id = $1',
+        'select scanned_through_s, active_window_end_s, pending_ranges, last_success_at, next_run_at from review_sync_state where seller_id = $1',
         [sellerId],
       );
       return rows[0]!;
@@ -83,6 +197,7 @@ describe.skipIf(!testDatabaseUrl)('Wildberries feedback cooldown', () => {
     const checkpoint = await readCheckpoint(pool);
     expect(checkpoint.last_success_at).toBeNull();
     expect(checkpoint.active_window_end_s).not.toBeNull();
+    expect(checkpoint.pending_ranges).toHaveLength(1);
 
     const newClient = new Pool({ connectionString: testDatabaseUrl });
     try {
@@ -92,7 +207,7 @@ describe.skipIf(!testDatabaseUrl)('Wildberries feedback cooldown', () => {
         name: 'WildberriesFeedbackCooldownError',
       });
       expect(wildberries.listUnansweredFeedbacksInWindow).toHaveBeenCalledTimes(
-        2,
+        3,
       );
       expect(await readCheckpoint(newClient)).toEqual(checkpoint);
     } finally {
@@ -113,9 +228,12 @@ describe.skipIf(!testDatabaseUrl)('Wildberries feedback cooldown', () => {
     ).resolves.toMatchObject({
       dateTo: Number(checkpoint.active_window_end_s),
     });
-    expect(
-      wildberries.listUnansweredFeedbacksInWindow,
-    ).toHaveBeenLastCalledWith(expect.objectContaining({ skip: 0 }));
+    expect(wildberries.listUnansweredFeedbacksInWindow).toHaveBeenCalledTimes(
+      4,
+    );
+    expect(wildberries.listUnansweredFeedbacksInWindow.mock.calls[3]).toEqual(
+      wildberries.listUnansweredFeedbacksInWindow.mock.calls[2],
+    );
     expect((await readCheckpoint(pool)).active_window_end_s).toBeNull();
   });
 
@@ -171,10 +289,10 @@ describe.skipIf(!testDatabaseUrl)('Wildberries feedback cooldown', () => {
 
   async function createRateLimitedDraftWorker() {
     const sellerId = randomUUID();
-    await commitReviewPage(
+    await upsertReviewsInRange(
       drizzle(pool),
       sellerId,
-      { checkpointS: 0, dateFrom: 0, dateTo: 1 },
+      { dateFrom: 0, dateTo: Math.floor(Date.now() / 1_000) + 1 },
       [
         {
           id: 'review',
@@ -182,7 +300,6 @@ describe.skipIf(!testDatabaseUrl)('Wildberries feedback cooldown', () => {
           productValuation: 5,
         },
       ],
-      false,
     );
     const generateForWorker = vi.fn().mockRejectedValue(rateLimited(180));
     const config = new ConfigService<Env, true>({
