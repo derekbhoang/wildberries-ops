@@ -5,6 +5,7 @@ import { Pool } from 'pg';
 import { z } from 'zod';
 import { envSchema } from '../config/env.validation.js';
 import { syncReviewPages } from '../db/review-sync-pages.js';
+import { WildberriesFeedbackCooldownError } from '../db/wildberries-feedback-cooldown.js';
 import { WildberriesModule } from '../wildberries/wildberries.module.js';
 import { WildberriesService } from '../wildberries/wildberries.service.js';
 import { DrizzleQueryError } from 'drizzle-orm/errors';
@@ -65,11 +66,15 @@ async function main() {
 try {
   await main();
 } catch (error) {
-  if (error instanceof DrizzleQueryError) {
-    console.error('Review sync failed while writing to PostgreSQL.');
+  if (error instanceof WildberriesFeedbackCooldownError) {
+    console.info(error.message);
   } else {
-    const message = error instanceof Error ? error.message : 'Unexpected error.';
-    console.error('Review sync failed.', message);
+    if (error instanceof DrizzleQueryError) {
+      console.error('Review sync failed while writing to PostgreSQL.');
+    } else {
+      const message = error instanceof Error ? error.message : 'Unexpected error.';
+      console.error('Review sync failed.', message);
+    }
+    process.exitCode = 1;
   }
-  process.exitCode = 1;
 }

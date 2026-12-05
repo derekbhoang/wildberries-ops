@@ -9,6 +9,7 @@ import { Pool } from 'pg';
 import type { Env } from './config/env.validation.js';
 import { WildberriesService } from './wildberries/wildberries.service.js';
 import { syncReviewPages } from './db/review-sync-pages.js';
+import { WildberriesFeedbackCooldownError } from './db/wildberries-feedback-cooldown.js';
 
 @Injectable()
 export class ReviewSyncScheduler implements OnApplicationShutdown {
@@ -43,7 +44,7 @@ export class ReviewSyncScheduler implements OnApplicationShutdown {
     };
   }
 
-    @Cron(CronExpression.EVERY_MINUTE, {
+  @Cron(CronExpression.EVERY_MINUTE, {
     name: 'review-sync',
     waitForCompletion: true,
   })
@@ -62,6 +63,14 @@ export class ReviewSyncScheduler implements OnApplicationShutdown {
         this.logger.log({ operation: 'scheduledReviewSync', ...result });
       }
     } catch (error) {
+      if (error instanceof WildberriesFeedbackCooldownError) {
+        this.logger.debug({
+          operation: 'scheduledReviewSyncDeferred',
+          retryNotBefore: error.retryNotBefore,
+        });
+        return;
+      }
+
       this.logger.error({
         operation: 'scheduledReviewSync',
         errorType: error instanceof Error ? error.name : 'UnknownError',

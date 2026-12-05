@@ -22,6 +22,13 @@
       "when": 1796271522205,
       "tag": "0002_review_draft_leases",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796434878685,
+      "tag": "0003_wildberries_feedback_cooldown",
+      "breakpoints": true
     }
   ]
 }

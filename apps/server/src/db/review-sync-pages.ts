@@ -9,6 +9,7 @@ import {
   type ReviewSyncWindow,
 } from './review-sync-window.js';
 import { reviews, reviewSyncState } from './schema.js';
+import { withWildberriesFeedbackCooldown } from './wildberries-feedback-cooldown.js';
 
 const PAGE_SIZE = 100;
 
@@ -121,12 +122,17 @@ export function syncReviewPages(
     let pagesFetched = 0;
 
     for (let skip = 0; ; skip += PAGE_SIZE) {
-      const { feedbacks } = await wildberries.listUnansweredFeedbacksInWindow({
-        dateFrom,
-        dateTo,
-        take: PAGE_SIZE,
-        skip,
-      });
+      const { feedbacks } = await withWildberriesFeedbackCooldown(
+        db,
+        sellerId,
+        () =>
+          wildberries.listUnansweredFeedbacksInWindow({
+            dateFrom,
+            dateTo,
+            take: PAGE_SIZE,
+            skip,
+          }),
+      );
 
       if (feedbacks.length > PAGE_SIZE) {
         throw new Error('Wildberries returned more reviews than requested.');

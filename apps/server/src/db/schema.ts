@@ -1,7 +1,5 @@
-import { sql } from 'drizzle-orm';
 import {
   bigint,
-  check,
   integer,
   pgEnum,
   pgTable,
@@ -66,3 +64,14 @@ export const reviewSyncState = pgTable(
     lastSuccessAt: timestamp('last_success_at', { withTimezone: true }),
     nextRunAt: timestamp('next_run_at', { withTimezone: true }),
 });
+
+export const wildberriesFeedbackCooldowns = pgTable(
+  'wildberries_feedback_cooldowns',
+  {
+    sellerId: text('seller_id').primaryKey(),
+    retryNotBefore: timestamp('retry_not_before', {
+      withTimezone: true,
+    }).notNull(),
+    fallbackSeconds: integer('fallback_seconds').notNull().default(0),
+  },
+);

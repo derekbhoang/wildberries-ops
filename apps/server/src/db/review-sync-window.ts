@@ -3,6 +3,7 @@ import { and, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-orm';
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Pool } from 'pg';
 import { reviewSyncState } from './schema.js';
+import { checkWildberriesFeedbackCooldown } from './wildberries-feedback-cooldown.js';
 
 const MAX_SYNC_WINDOW_S = 3 * 24 * 60 * 60;
 const REVIEW_SYNC_OVERLAP_S = 10 * 60;
@@ -120,6 +121,7 @@ export async function withReviewSyncWindow<T>(
     }
 
     const db = drizzle({ client });
+    await checkWildberriesFeedbackCooldown(db, sellerId);
     const window = await openReviewSyncWindow(db, sellerId, intervalMinutes);
     if (connectionError) throw connectionError;
     if (!window) return null;

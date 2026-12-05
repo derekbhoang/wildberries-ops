@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { DrizzleQueryError } from 'drizzle-orm/errors';
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import type { Env } from '../config/env.validation.js';
@@ -17,15 +18,18 @@ import {
   releaseReviewDraft,
 } from '../db/review-draft-lease.js';
 import {
+  checkWildberriesFeedbackCooldown,
+  WildberriesFeedbackCooldownError,
+  withWildberriesFeedbackCooldown,
+} from '../db/wildberries-feedback-cooldown.js';
+import {
   FeedbackDraftsService,
   type WorkerFeedbackDraftResult,
 } from './feedback-drafts.service.js';
 
 const MAX_ATTEMPTS = 3;
 const INITIAL_RETRY_DELAY_MS = 60_000;
-const DEFAULT_RATE_LIMIT_DELAY_MS = 60_000;
 
-type DraftDatabase = Parameters<typeof claimReviewDraft>[0];
 type DraftClaim = NonNullable<Awaited<ReturnType<typeof claimReviewDraft>>>;
 
 @Injectable()
@@ -36,7 +40,7 @@ export class ReviewDraftWorker implements OnApplicationShutdown {
     db: NodePgDatabase;
     sellerId: string;
   };
-  private resumeAt = 0;
+  private paused = false;
 
   constructor(
     config: ConfigService<Env, true>,
@@ -74,10 +78,11 @@ export class ReviewDraftWorker implements OnApplicationShutdown {
     waitForCompletion: true,
   })
   async tick(): Promise<void> {
-    if (!this.settings || Date.now() < this.resumeAt) return;
+    if (!this.settings || this.paused) return;
     const { db, sellerId } = this.settings;
 
     try {
+      await checkWildberriesFeedbackCooldown(db, sellerId);
       const claim = await claimReviewDraft(db, sellerId);
       if (!claim) return;
 
@@ -90,9 +95,8 @@ export class ReviewDraftWorker implements OnApplicationShutdown {
 
       let result: WorkerFeedbackDraftResult;
       try {
-        result = await this.drafts.generateForWorker(
-          claim.feedbackId,
-          claim.inputHash,
+        result = await withWildberriesFeedbackCooldown(db, sellerId, () =>
+          this.drafts.generateForWorker(claim.feedbackId, claim.inputHash),
         );
       } catch (error) {
         await this.handleGenerationFailure(db, claim, error);
@@ -101,6 +105,8 @@ export class ReviewDraftWorker implements OnApplicationShutdown {
 
       await finishReviewDraft(db, claim, result);
     } catch (error) {
+      if (error instanceof WildberriesFeedbackCooldownError) return;
+
       // If a database operation fails, let the lease expire for recovery.
       this.logger.error({
         code: 'DRAFT_WORKER_TICK_FAILED',
@@ -114,6 +120,24 @@ export class ReviewDraftWorker implements OnApplicationShutdown {
     claim: DraftClaim,
     error: unknown,
   ): Promise<void> {
+    if (error instanceof DrizzleQueryError) {
+      // A cooldown read failure or rejected cooldown write did not use a draft attempt.
+      await releaseReviewDraft(
+        db,
+        claim,
+        new Date(Date.now() + INITIAL_RETRY_DELAY_MS),
+        { refundAttempt: true },
+      );
+      throw error;
+    }
+
+    if (error instanceof WildberriesFeedbackCooldownError) {
+      await releaseReviewDraft(db, claim, error.retryNotBefore, {
+        refundAttempt: true,
+      });
+      return;
+    }
+
     const status =
       error instanceof HttpException ? error.getStatus() : undefined;
     const response =
@@ -124,7 +148,7 @@ export class ReviewDraftWorker implements OnApplicationShutdown {
     const now = Date.now();
 
     if (code === 'WB_ACCESS_DENIED') {
-      this.resumeAt = Infinity;
+      this.paused = true;
 
       this.logger.error({
         code,
@@ -134,30 +158,6 @@ export class ReviewDraftWorker implements OnApplicationShutdown {
       });
 
       await releaseReviewDraft(db, claim, new Date(now), {
-        refundAttempt: true,
-      });
-      return;
-    }
-
-    if (code === 'WB_RATE_LIMITED') {
-      const seconds =
-        'retryAfterSeconds' in details
-          ? details.retryAfterSeconds
-          : undefined;
-
-      const retryAt = new Date(
-        typeof seconds === 'number' &&
-          Number.isSafeInteger(seconds) &&
-          seconds >= 0
-          ? now + seconds * 1_000
-          : now + DEFAULT_RATE_LIMIT_DELAY_MS,
-      );
-
-      this.resumeAt = Number.isNaN(retryAt.getTime())
-        ? now + DEFAULT_RATE_LIMIT_DELAY_MS
-        : retryAt.getTime();
-
-      await releaseReviewDraft(db, claim, new Date(this.resumeAt), {
         refundAttempt: true,
       });
       return;
@@ -185,7 +185,7 @@ export class ReviewDraftWorker implements OnApplicationShutdown {
       });
     }
   }
-  
+
   async onApplicationShutdown(): Promise<void> {
     await this.settings?.pool.end();
   }
