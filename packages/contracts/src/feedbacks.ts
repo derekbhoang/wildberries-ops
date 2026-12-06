@@ -18,7 +18,6 @@ export const feedbackSchema = z.object({
   orderStatus: z.string().nullish(),
 });
 
-// Public response returned by GET /feedbacks.
 export const feedbacksPageSchema = z.object({
   countUnanswered: z.number().int().nonnegative(),
   countArchive: z.number().int().nonnegative(),
@@ -38,6 +37,18 @@ export const feedbackAnswerSchema = z.strictObject({
 });
 
 export type FeedbackAnswer = z.infer<typeof feedbackAnswerSchema>;
+
+const feedbackWithSavedDraftSchema = feedbackSchema.extend({
+  savedDraft: feedbackAnswerSchema.shape.text.optional(),
+});
+
+// Public response returned by GET /feedbacks.
+export const feedbacksPageWithDraftsSchema = feedbacksPageSchema.extend({
+  feedbacks: z.array(feedbackWithSavedDraftSchema),
+});
+
+export type FeedbackWithSavedDraft = z.infer<typeof feedbackWithSavedDraftSchema>;
+export type FeedbacksPageWithDrafts = z.infer<typeof feedbacksPageWithDraftsSchema>;
 
 export const reviewInboxPageSchema = z.strictObject({
   feedbacks: z.array(

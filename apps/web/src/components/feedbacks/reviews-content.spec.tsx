@@ -32,7 +32,7 @@ const feedback = {
 async function renderInbox() {
   // Resolve the async Server Component before rendering its interactive children.
   const results = await ReviewResults({ page: 1 });
-  render(<ReplyNotifications>{results}</ReplyNotifications>);
+  return render(<ReplyNotifications>{results}</ReplyNotifications>);
 }
 
 function enterManualReply() {
@@ -144,6 +144,45 @@ describe("Review inbox", () => {
       }),
     );
     expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("loads saved drafts and refreshes the preview without overwriting edits", async () => {
+    const queueReview = (savedDraft: string) => {
+      fetchMock.mockResolvedValueOnce(
+        Response.json({
+          countUnanswered: 1,
+          countArchive: 0,
+          feedbacks: [{ ...feedback, savedDraft }],
+        }),
+      );
+    };
+    fetchMock.mockReset();
+    queueReview(draftText);
+    const view = await renderInbox();
+    const preview = screen.getByRole<HTMLTextAreaElement>("textbox", {
+      name: "Draft preview",
+    });
+    expect(preview.value).toBe(draftText);
+    expect(screen.getByRole("button", { name: "Regenerate" })).toBeTruthy();
+    const reply = enterManualReply();
+
+    queueReview("A newer background draft.");
+    view.rerender(
+      <ReplyNotifications>{await ReviewResults({ page: 1 })}</ReplyNotifications>,
+    );
+    expect(preview.value).toBe("A newer background draft.");
+    expect(reply.value).toBe(manualText);
+
+    fireEvent.change(preview, { target: { value: editedText } });
+    queueReview("Another background draft.");
+    view.rerender(
+      <ReplyNotifications>{await ReviewResults({ page: 1 })}</ReplyNotifications>,
+    );
+    expect(preview.value).toBe(editedText);
+    expect(reply.value).toBe(manualText);
+    fireEvent.click(screen.getByRole("button", { name: "Use draft" }));
+    expect(reply.value).toBe(editedText);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it.each([

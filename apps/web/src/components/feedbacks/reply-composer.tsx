@@ -28,6 +28,7 @@ const replyLengthMessage = "Enter a reply between 2 and 5,000 characters.";
 
 type ReplyComposerProps = {
   feedbackId: string;
+  savedDraft?: string;
   /** Supply a Server Action to enable AI drafting. */
   generateDraftAction?: GenerateReplyDraftAction;
 };
@@ -36,7 +37,11 @@ export default function ReplyComposer(props: ReplyComposerProps) {
   return <ReviewReplyComposer key={props.feedbackId} {...props} />;
 }
 
-function ReviewReplyComposer({ feedbackId, generateDraftAction }: ReplyComposerProps) {
+function ReviewReplyComposer({
+  feedbackId,
+  savedDraft,
+  generateDraftAction,
+}: ReplyComposerProps) {
   const inputId = useId();
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const router = useRouter();
@@ -173,6 +178,7 @@ function ReviewReplyComposer({ feedbackId, generateDraftAction }: ReplyComposerP
       {state.status !== "answered" && (
         <ReplyDraft
           feedbackId={feedbackId}
+          savedDraft={savedDraft}
           generateDraftAction={generateDraftAction}
           disabled={pending || coolingDown || needsStatusCheck || answered}
           hasReply={text.length > 0}

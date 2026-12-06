@@ -1,6 +1,6 @@
 import "server-only";
 
-import type { Feedback } from "@wildberries-ops/contracts";
+import type { FeedbackWithSavedDraft } from "@wildberries-ops/contracts";
 import Link from "next/link";
 import { Suspense } from "react";
 import { generateFeedbackDraftAction } from "@/app/actions/feedbacks";
@@ -38,7 +38,7 @@ function parsePage(value: SearchParams[string]): number | null {
     : null;
 }
 
-function ReviewCard({ review }: { review: Feedback }) {
+function ReviewCard({ review }: { review: FeedbackWithSavedDraft }) {
   const product = review.productDetails;
   const size = product?.size?.trim();
   const userName = review.userName?.trim();
@@ -121,6 +121,7 @@ function ReviewCard({ review }: { review: Feedback }) {
 
       <ReplyComposer
         feedbackId={review.id}
+        savedDraft={review.savedDraft}
         generateDraftAction={generateFeedbackDraftAction}
       />
     </article>

@@ -7,6 +7,7 @@ export type GenerateReplyDraftAction = typeof generateFeedbackDraftAction;
 
 export default function ReplyDraft({
   feedbackId,
+  savedDraft,
   generateDraftAction,
   disabled,
   hasReply,
@@ -14,6 +15,7 @@ export default function ReplyDraft({
   onAlreadyAnswered,
 }: {
   feedbackId: string;
+  savedDraft?: string;
   generateDraftAction?: GenerateReplyDraftAction;
   disabled: boolean;
   hasReply: boolean;
@@ -24,7 +26,8 @@ export default function ReplyDraft({
   const requestId = useRef(0);
   const inFlight = useRef(false);
   const [generating, setGenerating] = useState(false);
-  const [suggestion, setSuggestion] = useState<string | null>(null);
+  const [localSuggestion, setLocalSuggestion] = useState<string | null>(null);
+  const suggestion = localSuggestion ?? savedDraft ?? null;
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
@@ -58,7 +61,7 @@ export default function ReplyDraft({
         return;
       }
 
-      setSuggestion(parsed.data.text);
+      setLocalSuggestion(parsed.data.text);
       setNotice("Draft ready. Review and edit it before using it.");
     } catch {
       if (currentRequest === requestId.current) {
@@ -121,7 +124,7 @@ export default function ReplyDraft({
             id={inputId}
             value={suggestion}
             onChange={(event) => {
-              setSuggestion(event.target.value);
+              setLocalSuggestion(event.target.value);
               setNotice("");
             }}
             maxLength={5000}

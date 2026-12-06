@@ -5,6 +5,7 @@ import {
   ServiceUnavailableException,
   type INestApplication,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import type { Server } from 'node:http';
 import request from 'supertest';
@@ -17,6 +18,7 @@ import {
   it,
   vi,
 } from 'vitest';
+import { ReviewInboxService } from '../review-inbox/review-inbox.service.js';
 import { FeedbacksController } from './feedbacks.controller.js';
 import type { FeedbacksPage } from './wildberries.schemas.js';
 import { WildberriesService } from './wildberries.service.js';
@@ -45,6 +47,11 @@ describe('FeedbacksController', () => {
     const moduleRef = await Test.createTestingModule({
       controllers: [FeedbacksController],
       providers: [
+        ReviewInboxService,
+        {
+          provide: ConfigService,
+          useValue: new ConfigService({ DATABASE_URL: '', WB_SELLER_ID: '' }),
+        },
         {
           provide: WildberriesService,
           useValue: {

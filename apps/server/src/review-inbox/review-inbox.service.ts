@@ -6,14 +6,18 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
+  feedbackAnswerSchema,
   reviewInboxPageSchema,
+  type Feedback,
+  type FeedbackWithSavedDraft,
   type ReviewInboxPage,
 } from '@wildberries-ops/contracts';
-import { and, desc, eq, ne } from 'drizzle-orm';
+import { and, desc, eq, inArray, ne } from 'drizzle-orm';
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import type { Env } from '../config/env.validation.js';
 import { reviews, reviewSyncState } from '../db/schema.js';
+import { toReviewDraftInputs } from '../feedback-drafts/review-draft-inputs.js';
 import type { FeedbacksQuery } from '../wildberries/feedbacks-query.schema.js';
 
 @Injectable()
@@ -38,6 +42,53 @@ export class ReviewInboxService implements OnApplicationShutdown {
       });
     });
     this.settings = { sellerId, pool, db: drizzle(pool) };
+  }
+
+  async withSavedDrafts(
+    feedbacks: Feedback[],
+  ): Promise<FeedbackWithSavedDraft[]> {
+    if (!this.settings || feedbacks.length === 0) return feedbacks;
+
+    const { db, sellerId } = this.settings;
+    try {
+      const rows = await db
+        .select({
+          feedbackId: reviews.feedbackId,
+          inputHash: reviews.inputHash,
+          draftText: reviews.draftText,
+        })
+        .from(reviews)
+        .where(
+          and(
+            eq(reviews.sellerId, sellerId),
+            eq(reviews.draftStatus, 'ready'),
+            inArray(
+              reviews.feedbackId,
+              feedbacks.map(({ id }) => id.trim()),
+            ),
+          ),
+        );
+
+      const drafts = new Map(rows.map((row) => [row.feedbackId, row]));
+      return feedbacks.map((feedback) => {
+        const saved = drafts.get(feedback.id.trim());
+        if (
+          !saved ||
+          saved.inputHash !== toReviewDraftInputs(feedback).inputHash
+        ) {
+          return feedback;
+        }
+
+        const text = feedbackAnswerSchema.shape.text.safeParse(saved.draftText);
+        return text.success ? { ...feedback, savedDraft: text.data } : feedback;
+      });
+    } catch (error) {
+      this.logger.warn({
+        operation: 'loadSavedReviewDrafts',
+        errorType: error instanceof Error ? error.name : 'UnknownError',
+      });
+      return feedbacks;
+    }
   }
 
   async list({ take, skip }: FeedbacksQuery): Promise<ReviewInboxPage> {

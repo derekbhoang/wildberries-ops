@@ -17,24 +17,33 @@ import {
   type FeedbackAnswer,
   type FeedbackAnswerResult,
   type FeedbackAnswerStatus,
+  type FeedbacksPageWithDrafts,
 } from '@wildberries-ops/contracts';
+import { ReviewInboxService } from '../review-inbox/review-inbox.service.js';
 import {
   feedbacksQuerySchema,
   type FeedbacksQuery,
 } from './feedbacks-query.schema.js';
-import type { FeedbacksPage } from './wildberries.schemas.js';
 import { WildberriesService } from './wildberries.service.js';
 
 @Controller('feedbacks')
 @UsePipes(new StandardSchemaValidationPipe())
 export class FeedbacksController {
-  constructor(private readonly wildberries: WildberriesService) {}
+  constructor(
+    private readonly wildberries: WildberriesService,
+    private readonly inbox: ReviewInboxService,
+  ) {}
 
   @Get()
-  list(
+  @Header('Cache-Control', 'no-store')
+  async list(
     @Query({ schema: feedbacksQuerySchema }) query: FeedbacksQuery,
-  ): Promise<FeedbacksPage> {
-    return this.wildberries.listUnansweredFeedbacks(query);
+  ): Promise<FeedbacksPageWithDrafts> {
+    const page = await this.wildberries.listUnansweredFeedbacks(query);
+    return {
+      ...page,
+      feedbacks: await this.inbox.withSavedDrafts(page.feedbacks),
+    };
   }
 
   @Post(':id/answer')

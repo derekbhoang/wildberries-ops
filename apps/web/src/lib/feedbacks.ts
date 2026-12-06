@@ -6,11 +6,11 @@ import {
   feedbackAnswerStatusSchema,
   feedbackDraftSchema,
   feedbackIdSchema,
-  feedbacksPageSchema,
+  feedbacksPageWithDraftsSchema,
   type FeedbackAnswerResult,
   type FeedbackAnswerStatus,
   type FeedbackDraft,
-  type FeedbacksPage,
+  type FeedbacksPageWithDrafts,
 } from "@wildberries-ops/contracts";
 
 export type GetFeedbacksOptions = {
@@ -19,7 +19,7 @@ export type GetFeedbacksOptions = {
 };
 
 export type FeedbacksResult =
-  | { ok: true; data: FeedbacksPage }
+  | { ok: true; data: FeedbacksPageWithDrafts }
   | {
       ok: false;
       reason: "rate-limited";
@@ -126,7 +126,7 @@ export async function getFeedbacks({
     };
   }
 
-  const parsed = feedbacksPageSchema.safeParse(body);
+  const parsed = feedbacksPageWithDraftsSchema.safeParse(body);
   return parsed.success
     ? { ok: true, data: parsed.data }
     : { ok: false, reason: "invalid-response" };

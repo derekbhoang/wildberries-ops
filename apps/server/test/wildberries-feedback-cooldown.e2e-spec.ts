@@ -21,7 +21,9 @@ import {
 } from '../src/db/wildberries-feedback-cooldown.js';
 import type { FeedbackDraftsService } from '../src/feedback-drafts/feedback-drafts.service.js';
 import { ReviewDraftWorker } from '../src/feedback-drafts/review-draft-worker.js';
-import type { WildberriesService } from '../src/wildberries/wildberries.service.js';
+import { ReviewInboxService } from '../src/review-inbox/review-inbox.service.js';
+import { FeedbacksController } from '../src/wildberries/feedbacks.controller.js';
+import { WildberriesService } from '../src/wildberries/wildberries.service.js';
 
 const testDatabaseUrl = process.env.WB_TEST_DATABASE_URL;
 const migrationsFolder = fileURLToPath(new URL('../drizzle', import.meta.url));
@@ -44,6 +46,78 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
 
   afterAll(async () => {
     await pool?.end();
+  });
+
+  it('only attaches drafts matching the configured seller and current review inputs', async () => {
+    const sellerId = randomUUID();
+    const otherSellerId = randomUUID();
+    const review = {
+      id: 'matching-review',
+      createdDate: '2026-11-01T10:00:00Z',
+      productValuation: 5,
+      text: 'Great fit',
+    };
+    const changed = { ...review, id: 'changed-review' };
+    const foreign = { ...review, id: 'other-seller-review' };
+    const range = { dateFrom: 0, dateTo: 2_000_000_000 };
+    const db = drizzle(pool);
+    await upsertReviewsInRange(db, sellerId, range, [review, changed]);
+    await upsertReviewsInRange(db, otherSellerId, range, [review, foreign]);
+    await pool.query(
+      "update reviews set draft_status = 'ready', draft_text = $1 where seller_id = $2",
+      ['Thank you for your feedback.', sellerId],
+    );
+    await pool.query(
+      "update reviews set draft_status = 'ready', draft_text = $1 where seller_id = $2",
+      ['A draft for another seller.', otherSellerId],
+    );
+
+    const editedReview = {
+      ...changed,
+      text: 'The fit was worse than expected.',
+    };
+    const moduleFixture = await Test.createTestingModule({
+      controllers: [FeedbacksController],
+      providers: [
+        ReviewInboxService,
+        {
+          provide: ConfigService,
+          useValue: new ConfigService<Env, true>({
+            DATABASE_URL: testDatabaseUrl,
+            WB_SELLER_ID: sellerId,
+          }),
+        },
+        {
+          provide: WildberriesService,
+          useValue: {
+            listUnansweredFeedbacks: () =>
+              Promise.resolve({
+                countUnanswered: 3,
+                countArchive: 0,
+                feedbacks: [review, editedReview, foreign],
+              }),
+          },
+        },
+      ],
+    }).compile();
+    const app = moduleFixture.createNestApplication();
+    try {
+      await app.init();
+      await request(app.getHttpServer())
+        .get('/feedbacks')
+        .expect('Cache-Control', 'no-store')
+        .expect(200, {
+          countUnanswered: 3,
+          countArchive: 0,
+          feedbacks: [
+            { ...review, savedDraft: 'Thank you for your feedback.' },
+            editedReview,
+            foreign,
+          ],
+        });
+    } finally {
+      await app.close();
+    }
   });
 
   it('returns paginated reviews and saved drafts scoped to the configured seller', async () => {

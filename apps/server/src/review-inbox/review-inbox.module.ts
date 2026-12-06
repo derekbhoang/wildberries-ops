@@ -5,5 +5,6 @@ import { ReviewInboxService } from './review-inbox.service.js';
 @Module({
   controllers: [ReviewInboxController],
   providers: [ReviewInboxService],
+  exports: [ReviewInboxService],
 })
 export class ReviewInboxModule {}
