@@ -39,6 +39,25 @@ export const feedbackAnswerSchema = z.strictObject({
 
 export type FeedbackAnswer = z.infer<typeof feedbackAnswerSchema>;
 
+export const reviewInboxPageSchema = z.strictObject({
+  feedbacks: z.array(
+    feedbackSchema.extend({
+      reviewVersion: z.string().min(1),
+      draft: z.discriminatedUnion("status", [
+        z.object({
+          status: z.literal("ready"),
+          text: feedbackAnswerSchema.shape.text,
+        }),
+        z.object({ status: z.enum(["pending", "generating", "failed"]) }),
+      ]),
+    }),
+  ),
+  hasNext: z.boolean(),
+  lastSuccessAt: z.iso.datetime().nullable(),
+});
+
+export type ReviewInboxPage = z.infer<typeof reviewInboxPageSchema>;
+
 export const feedbackDraftSchema = z.strictObject({
   feedbackId: feedbackIdSchema,
   text: feedbackAnswerSchema.shape.text,

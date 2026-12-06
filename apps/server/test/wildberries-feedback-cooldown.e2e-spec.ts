@@ -2,11 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Test } from '@nestjs/testing';
 import type { Feedback } from '@wildberries-ops/contracts';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Pool } from 'pg';
+import request from 'supertest';
 import type { Env } from '../src/config/env.validation.js';
+import { reviews, reviewSyncState } from '../src/db/schema.js';
 import {
   ReviewSyncRangeOverflowError,
   syncReviewPages,
@@ -41,6 +44,126 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
 
   afterAll(async () => {
     await pool?.end();
+  });
+
+  it('returns paginated reviews and saved drafts scoped to the configured seller', async () => {
+    const sellerId = randomUUID();
+    const otherSellerId = randomUUID();
+    const createdAt = new Date('2026-11-01T10:00:00Z');
+    const older = new Date('2026-10-25T10:00:00Z');
+    const lastSuccessAt = new Date('2026-11-20T10:00:00Z');
+    const db = drizzle(pool);
+    await db.insert(reviews).values([
+      {
+        sellerId,
+        feedbackId: 'review-a',
+        createdAt,
+        inputHash: 'version-a',
+        rating: 4,
+        reviewText: 'Good fit',
+        productNmId: 123,
+        productName: 'Shirt',
+        productSize: 'M',
+        draftStatus: 'ready',
+        draftText: 'Thank you for your review.',
+      },
+      {
+        sellerId,
+        feedbackId: 'review-z',
+        createdAt,
+        inputHash: 'version-z',
+        rating: 5,
+      },
+      {
+        sellerId,
+        feedbackId: 'older-review',
+        createdAt: older,
+        inputHash: 'version-older',
+        rating: 3,
+      },
+      {
+        sellerId,
+        feedbackId: 'answered-review',
+        createdAt: lastSuccessAt,
+        inputHash: 'version-answered',
+        rating: 5,
+        draftStatus: 'skipped',
+      },
+      {
+        sellerId: otherSellerId,
+        feedbackId: 'review-a',
+        createdAt: lastSuccessAt,
+        inputHash: 'version-other',
+        rating: 5,
+        draftStatus: 'ready',
+        draftText: 'A draft belonging to another seller.',
+      },
+    ]);
+    vi.stubEnv('WB_API_KEY', 'test-wb-api-key');
+    vi.stubEnv('OPENAI_API_KEY', 'test-openai-api-key');
+    vi.stubEnv('OPENAI_REPLY_MODEL', 'test-reply-model');
+    vi.stubEnv('REVIEW_SYNC_INTERVAL_MINUTES', undefined);
+    const { AppModule } = await import('../src/app.module.js');
+    const moduleFixture = await Test.createTestingModule({
+      imports: [AppModule],
+    })
+      .overrideProvider(ConfigService)
+      .useValue(
+        new ConfigService<Env, true>({
+          DATABASE_URL: testDatabaseUrl,
+          WB_SELLER_ID: sellerId,
+          REVIEW_DRAFT_WORKER_ENABLED: false,
+        }),
+      )
+      .compile();
+    const app = moduleFixture.createNestApplication();
+
+    try {
+      await app.init();
+      const inbox = request(app.getHttpServer());
+      const beforeSync = await inbox.get('/feedbacks/inbox?take=1').expect(200);
+      expect(beforeSync.body).toMatchObject({ lastSuccessAt: null });
+
+      await db.insert(reviewSyncState).values({
+        sellerId,
+        scannedThroughS: lastSuccessAt.getTime() / 1_000,
+        lastSuccessAt,
+      });
+      const first = await inbox
+        .get('/feedbacks/inbox?take=2')
+        .expect('Cache-Control', 'no-store')
+        .expect(200);
+      expect(first.body).toMatchObject({
+        lastSuccessAt: '2026-11-20T10:00:00.000Z',
+        hasNext: true,
+        feedbacks: [
+          { id: 'review-z', draft: { status: 'pending' } },
+          {
+            id: 'review-a',
+            createdDate: '2026-11-01T10:00:00.000Z',
+            text: 'Good fit',
+            productValuation: 4,
+            productDetails: { nmId: 123, productName: 'Shirt', size: 'M' },
+            reviewVersion: 'version-a',
+            draft: { status: 'ready', text: 'Thank you for your review.' },
+          },
+        ],
+      });
+      const second = await inbox
+        .get('/feedbacks/inbox?take=2&skip=2')
+        .expect(200);
+      expect(second.body).toMatchObject({
+        hasNext: false,
+        feedbacks: [{ id: 'older-review' }],
+      });
+      await inbox
+        .get('/feedbacks/inbox')
+        .query({ sellerId: otherSellerId })
+        .expect(400);
+    } finally {
+      await app.close();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('preserves reviews at the split boundary when an earlier review is answered', async () => {
