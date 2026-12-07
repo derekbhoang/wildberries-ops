@@ -29,6 +29,7 @@ describe('FeedbacksController', () => {
   const listUnansweredFeedbacks =
     vi.fn<WildberriesService['listUnansweredFeedbacks']>();
   const getFeedbackAnswer = vi.fn<WildberriesService['getFeedbackAnswer']>();
+  const getFeedbackForDraft = vi.fn<WildberriesService['getFeedbackForDraft']>();
   const answerFeedback = vi.fn<WildberriesService['answerFeedback']>();
   const page: FeedbacksPage = {
     countUnanswered: 12,
@@ -42,6 +43,10 @@ describe('FeedbacksController', () => {
         productDetails: { nmId: 123, productName: 'Coffee' },
       },
     ],
+  };
+  const versionedPage = {
+    ...page,
+    feedbacks: [{ ...page.feedbacks[0], reviewVersion: expect.stringMatching(/^[a-f0-9]{64}$/) }],
   };
 
   beforeAll(async () => {
@@ -59,6 +64,7 @@ describe('FeedbacksController', () => {
           useValue: {
             listUnansweredFeedbacks,
             getFeedbackAnswer,
+            getFeedbackForDraft,
             answerFeedback,
           },
         },
@@ -74,6 +80,8 @@ describe('FeedbacksController', () => {
     listUnansweredFeedbacks.mockResolvedValue(page);
     getFeedbackAnswer.mockReset();
     getFeedbackAnswer.mockResolvedValue({ id: 'review-1', answer: null });
+    getFeedbackForDraft.mockReset();
+    getFeedbackForDraft.mockResolvedValue({ ...page.feedbacks[0]!, answer: null });
     answerFeedback.mockReset();
     answerFeedback.mockResolvedValue({ status: 'submitted' });
   });
@@ -87,7 +95,7 @@ describe('FeedbacksController', () => {
       .get('/feedbacks')
       .expect('Content-Type', /json/)
       .expect(200)
-      .expect(page);
+      .expect(({ body }) => expect(body).toEqual(versionedPage));
 
     expect(listUnansweredFeedbacks).toHaveBeenCalledExactlyOnceWith({
       take: 50,
@@ -104,7 +112,7 @@ describe('FeedbacksController', () => {
     await request(app.getHttpServer())
       .get(`/feedbacks?${query}`)
       .expect(200)
-      .expect(page);
+      .expect(({ body }) => expect(body).toEqual(versionedPage));
 
     expect(listUnansweredFeedbacks).toHaveBeenCalledExactlyOnceWith(options);
   });
@@ -217,6 +225,54 @@ describe('FeedbacksController', () => {
   });
 
   describe('POST /feedbacks/:id/answer', () => {
+    it('rejects an edited live review until the seller submits its current version', async () => {
+      const view = await request(app.getHttpServer()).get('/feedbacks').expect(200);
+      const oldVersion = view.body.feedbacks[0].reviewVersion as string;
+      expect(oldVersion).toMatch(/^[a-f0-9]{64}$/);
+      const edited = { ...page.feedbacks[0]!, text: 'The product broke.' };
+      getFeedbackForDraft.mockResolvedValue({ ...edited, answer: null });
+
+      await request(app.getHttpServer())
+        .post('/feedbacks/review-1/answer')
+        .send({ text: 'Thank you!', reviewVersion: oldVersion })
+        .expect(409)
+        .expect(({ body }) => expect(body.code).toBe('WB_REVIEW_CHANGED'));
+      expect(answerFeedback).not.toHaveBeenCalled();
+
+      listUnansweredFeedbacks.mockResolvedValue({ ...page, feedbacks: [edited] });
+      const refreshed = await request(app.getHttpServer()).get('/feedbacks').expect(200);
+      const reviewVersion = refreshed.body.feedbacks[0].reviewVersion as string;
+      expect(reviewVersion).not.toBe(oldVersion);
+      await request(app.getHttpServer())
+        .post('/feedbacks/review-1/answer')
+        .send({ text: 'Thank you!', reviewVersion })
+        .expect(200);
+      expect(answerFeedback).toHaveBeenCalledExactlyOnceWith('review-1', { text: 'Thank you!' });
+    });
+
+    it('blocks a reply when Wildberries already has one', async () => {
+      getFeedbackForDraft.mockResolvedValueOnce({
+        ...page.feedbacks[0]!,
+        answer: { text: 'Already posted.', state: 'wbRu' },
+      });
+      await request(app.getHttpServer())
+        .post('/feedbacks/review-1/answer')
+        .send({ text: 'Thank you!' })
+        .expect(409)
+        .expect(({ body }) => expect(body.code).toBe('WB_REPLY_ALREADY_RECORDED'));
+      expect(answerFeedback).not.toHaveBeenCalled();
+    });
+
+    it('returns a verification failure without making a write if the lookup fails', async () => {
+      getFeedbackForDraft.mockRejectedValueOnce(new GatewayTimeoutException());
+      await request(app.getHttpServer())
+        .post('/feedbacks/review-1/answer')
+        .send({ text: 'Thank you!' })
+        .expect(502)
+        .expect(({ body }) => expect(body.code).toBe('WB_REPLY_VERIFICATION_FAILED'));
+      expect(answerFeedback).not.toHaveBeenCalled();
+    });
+
     it('submits the trimmed reply and returns JSON with HTTP 200', async () => {
       await request(app.getHttpServer())
         .post('/feedbacks/%20review-1%20/answer')

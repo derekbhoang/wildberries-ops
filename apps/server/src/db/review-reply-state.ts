@@ -95,7 +95,7 @@ export async function settleReviewReply(
   db: ReplyDb,
   key: ReviewKey,
   attemptToken: string,
-  status: 'open' | 'needs_check' | 'submitted',
+  status: ReplyState['status'],
 ) {
   const needsCheck = status === 'needs_check';
   await db

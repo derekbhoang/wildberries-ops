@@ -21,6 +21,7 @@ type ComposerState = (
 ) & {
   retryAt?: number;
   needsStatusCheck?: boolean;
+  staleReviewVersion?: string;
 };
 
 const initialState = { status: "idle", message: "" } satisfies ComposerState;
@@ -28,6 +29,7 @@ const replyLengthMessage = "Enter a reply between 2 and 5,000 characters.";
 
 type ReplyComposerProps = {
   feedbackId: string;
+  reviewVersion?: string;
   savedDraft?: string;
   replyStatus?: ReviewReplyStatus;
   /** Supply a Server Action to enable AI drafting. */
@@ -40,6 +42,7 @@ export default function ReplyComposer(props: ReplyComposerProps) {
 
 function ReviewReplyComposer({
   feedbackId,
+  reviewVersion,
   savedDraft,
   replyStatus,
   generateDraftAction,
@@ -68,6 +71,8 @@ function ReviewReplyComposer({
       if (
         !checking &&
         (previousState.needsStatusCheck ||
+          (previousState.staleReviewVersion !== undefined &&
+            previousState.staleReviewVersion === reviewVersion) ||
           (replyStatus === "needs_check" && previousState.status !== "unanswered"))
       ) {
         return previousState;
@@ -102,6 +107,14 @@ function ReviewReplyComposer({
       }
       if (result.status === "error" && result.reason === "already-answered") {
         setAlreadyAnswered(true);
+      }
+      if (result.status === "error" && result.reason === "review-changed") {
+        startTransition(() => router.refresh());
+        const submittedVersion = formData.get("reviewVersion");
+        return {
+          ...result,
+          staleReviewVersion: typeof submittedVersion === "string" ? submittedVersion : undefined,
+        };
       }
 
       const needsStatusCheck =
@@ -151,11 +164,17 @@ function ReviewReplyComposer({
     state.needsStatusCheck === true ||
     (replyStatus === "needs_check" && state.status !== "unanswered");
   const answered = alreadyAnswered || state.status === "answered";
+  const awaitingReview =
+    state.staleReviewVersion !== undefined &&
+    state.staleReviewVersion === reviewVersion;
 
   if (state.status === "submitted") return null;
 
   return (
     <form action={formAction} aria-busy={pending} className="space-y-3">
+      {reviewVersion !== undefined && (
+        <input type="hidden" name="reviewVersion" value={reviewVersion} />
+      )}
       <label htmlFor={inputId} className="block text-sm font-medium">
         Reply
       </label>
@@ -205,7 +224,11 @@ function ReviewReplyComposer({
 
       {state.status === "error" && (
         <p role="alert" className="text-sm text-destructive">
-          {state.message}
+          {state.reason === "review-changed" &&
+          reviewVersion !== undefined &&
+          !awaitingReview
+            ? "Review updated. Read it before sending your reply."
+            : state.message}
         </p>
       )}
       {state.status === "idle" && needsStatusCheck && (
@@ -235,7 +258,7 @@ function ReviewReplyComposer({
           type="submit"
           name="intent"
           value="send"
-          disabled={pending || !valid || coolingDown || needsStatusCheck || answered}
+          disabled={pending || !valid || coolingDown || needsStatusCheck || answered || awaitingReview}
         >
           {pending && !needsStatusCheck ? "Sending…" : "Send reply"}
         </Button>

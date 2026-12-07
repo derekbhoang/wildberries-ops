@@ -23,6 +23,8 @@ const failureMessages: Record<AnswerFeedbackFailure["reason"], string> = {
   "already-answered": "A reply was already recorded for this review.",
   "rate-limited": "Wildberries has temporarily limited requests. Wait before sending again.",
   rejected: "Wildberries rejected the reply. Review the text before sending again.",
+  "review-changed": "The review changed on Wildberries. Review it before sending again.",
+  "verification-failed": "Couldn’t verify the current review on Wildberries. Try sending again shortly.",
   "submission-unknown":
     "We couldn’t confirm whether your reply was submitted. Check the review before sending again.",
 };
@@ -34,6 +36,7 @@ export async function answerFeedbackAction(
 ): Promise<AnswerFeedbackActionState> {
   const result = await answerFeedback(feedbackId, {
     text: formData.get("text"),
+    reviewVersion: formData.get("reviewVersion") ?? undefined,
   });
 
   if (!result.ok) {

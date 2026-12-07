@@ -1,6 +1,11 @@
-import { ConflictException, HttpException, Injectable } from '@nestjs/common';
+import {
+  BadGatewayException,
+  ConflictException,
+  HttpException,
+  Injectable,
+} from '@nestjs/common';
 import type {
-  FeedbackAnswer,
+  FeedbackAnswerSubmission,
   FeedbacksPageWithDrafts,
 } from '@wildberries-ops/contracts';
 import {
@@ -9,6 +14,7 @@ import {
   reserveReviewReply,
   settleReviewReply,
 } from '../db/review-reply-state.js';
+import { toReviewDraftInputs } from '../feedback-drafts/review-draft-inputs.js';
 import { ReviewInboxService } from '../review-inbox/review-inbox.service.js';
 import type { FeedbacksQuery } from './feedbacks-query.schema.js';
 import { WildberriesService } from './wildberries.service.js';
@@ -19,6 +25,16 @@ const definiteRejections = new Set([
   'WB_REPLY_REJECTED',
 ]);
 
+function errorCode(error: unknown) {
+  const response = error instanceof HttpException ? error.getResponse() : null;
+  return response &&
+    typeof response === 'object' &&
+    'code' in response &&
+    typeof response.code === 'string'
+    ? response.code
+    : undefined;
+}
+
 @Injectable()
 export class ReviewRepliesService {
   constructor(
@@ -27,8 +43,16 @@ export class ReviewRepliesService {
   ) {}
 
   async list({ take, skip }: FeedbacksQuery): Promise<FeedbacksPageWithDrafts> {
-    if (!this.inbox.database)
-      return this.wildberries.listUnansweredFeedbacks({ take, skip });
+    if (!this.inbox.database) {
+      const page = await this.wildberries.listUnansweredFeedbacks({
+        take,
+        skip,
+      });
+      return {
+        ...page,
+        feedbacks: await this.inbox.withInboxDetails(page.feedbacks),
+      };
+    }
 
     const dateTo = Math.floor(Date.now() / 1_000);
     const feedbacks: FeedbacksPageWithDrafts['feedbacks'] = [];
@@ -62,9 +86,15 @@ export class ReviewRepliesService {
     return { ...page, feedbacks, hasNext: false };
   }
 
-  async send(feedbackId: string, body: FeedbackAnswer) {
+  async send(
+    feedbackId: string,
+    { text, reviewVersion }: FeedbackAnswerSubmission,
+  ) {
     const database = this.inbox.database;
-    if (!database) return this.wildberries.answerFeedback(feedbackId, body);
+    if (!database) {
+      await this.verifyReviewForReply(feedbackId, reviewVersion);
+      return this.wildberries.answerFeedback(feedbackId, { text });
+    }
 
     const { db, sellerId } = database;
     const key = { sellerId, feedbackId };
@@ -81,17 +111,21 @@ export class ReviewRepliesService {
       });
     }
 
+    try {
+      await this.verifyReviewForReply(feedbackId, reviewVersion);
+    } catch (error) {
+      const status =
+        errorCode(error) === 'WB_REPLY_ALREADY_RECORDED' ? 'answered' : 'open';
+      await settleReviewReply(db, key, attemptToken, status);
+      throw error;
+    }
+
     let result;
     try {
-      result = await this.wildberries.answerFeedback(feedbackId, body);
+      result = await this.wildberries.answerFeedback(feedbackId, { text });
     } catch (error) {
-      const response =
-        error instanceof HttpException ? error.getResponse() : null;
-      const code =
-        response && typeof response === 'object' && 'code' in response
-          ? response.code
-          : undefined;
-      const rejected = typeof code === 'string' && definiteRejections.has(code);
+      const code = errorCode(error);
+      const rejected = code !== undefined && definiteRejections.has(code);
       await settleReviewReply(
         db,
         key,
@@ -103,6 +137,41 @@ export class ReviewRepliesService {
 
     await settleReviewReply(db, key, attemptToken, 'submitted');
     return result;
+  }
+
+  private async verifyReviewForReply(
+    feedbackId: string,
+    reviewVersion: string | undefined,
+  ) {
+    let review;
+    try {
+      review = await this.wildberries.getFeedbackForDraft(feedbackId);
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === 'WB_ACCESS_DENIED' || code === 'WB_RATE_LIMITED')
+        throw error;
+      throw new BadGatewayException({
+        code: 'WB_REPLY_VERIFICATION_FAILED',
+        message: 'Could not verify the current review on Wildberries.',
+      });
+    }
+
+    if (review.answer !== null) {
+      throw new ConflictException({
+        code: 'WB_REPLY_ALREADY_RECORDED',
+        message: 'A reply already exists on Wildberries.',
+      });
+    }
+    if (
+      reviewVersion !== undefined &&
+      toReviewDraftInputs(review).inputHash !== reviewVersion
+    ) {
+      throw new ConflictException({
+        code: 'WB_REVIEW_CHANGED',
+        message:
+          'The review changed on Wildberries. Review it before sending again.',
+      });
+    }
   }
 
   check(feedbackId: string) {

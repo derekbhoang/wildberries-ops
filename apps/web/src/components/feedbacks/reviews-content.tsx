@@ -121,6 +121,7 @@ function ReviewCard({ review }: { review: FeedbackWithSavedDraft }) {
 
       <ReplyComposer
         feedbackId={review.id}
+        reviewVersion={review.reviewVersion}
         replyStatus={review.replyStatus}
         savedDraft={review.savedDraft}
         generateDraftAction={generateFeedbackDraftAction}

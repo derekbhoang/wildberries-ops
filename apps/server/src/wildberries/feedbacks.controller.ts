@@ -12,10 +12,10 @@ import {
   UsePipes,
 } from '@nestjs/common';
 import {
-  feedbackAnswerSchema,
+  feedbackAnswerSubmissionSchema,
   feedbackIdSchema,
-  type FeedbackAnswer,
   type FeedbackAnswerResult,
+  type FeedbackAnswerSubmission,
   type FeedbacksPageWithDrafts,
   type TrackedFeedbackAnswerStatus,
 } from '@wildberries-ops/contracts';
@@ -46,7 +46,8 @@ export class FeedbacksController {
   @HttpCode(HttpStatus.OK)
   answer(
     @Param('id', { schema: feedbackIdSchema }) id: string,
-    @Body({ schema: feedbackAnswerSchema }) body: FeedbackAnswer,
+    @Body({ schema: feedbackAnswerSubmissionSchema })
+    body: FeedbackAnswerSubmission,
   ): Promise<FeedbackAnswerResult> {
     return this.replies.send(id, body);
   }

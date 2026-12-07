@@ -2,7 +2,7 @@ import "server-only";
 
 import { unstable_rethrow } from "next/navigation";
 import {
-  feedbackAnswerSchema,
+  feedbackAnswerSubmissionSchema,
   trackedFeedbackAnswerStatusSchema,
   feedbackDraftSchema,
   feedbackIdSchema,
@@ -146,7 +146,8 @@ export type AnswerFeedbackResult =
     }
   | {
       ok: false;
-      reason: "access-denied" | "already-answered" | "rejected" | "submission-unknown";
+      reason: "access-denied" | "already-answered" | "rejected" | "review-changed" |
+        "verification-failed" | "submission-unknown";
     };
 
 export async function answerFeedback(
@@ -162,7 +163,7 @@ export async function answerFeedback(
     };
   }
 
-  const parsedAnswer = feedbackAnswerSchema.safeParse(input);
+  const parsedAnswer = feedbackAnswerSubmissionSchema.safeParse(input);
   if (!parsedAnswer.success) {
     return {
       ok: false,
@@ -197,7 +198,7 @@ export async function answerFeedback(
       body: JSON.stringify(parsedAnswer.data),
       cache: "no-store",
       redirect: "error",
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(25_000),
     });
 
     body = await response.json();
@@ -237,6 +238,12 @@ export async function answerFeedback(
 
   if (response.status === 409 && hasCode(body, "WB_REPLY_ALREADY_RECORDED")) {
     return { ok: false, reason: "already-answered" };
+  }
+  if (response.status === 409 && hasCode(body, "WB_REVIEW_CHANGED")) {
+    return { ok: false, reason: "review-changed" };
+  }
+  if (response.status === 502 && hasCode(body, "WB_REPLY_VERIFICATION_FAILED")) {
+    return { ok: false, reason: "verification-failed" };
   }
 
   if (response.status === 400) {

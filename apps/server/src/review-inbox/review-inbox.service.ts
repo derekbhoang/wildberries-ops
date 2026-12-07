@@ -52,7 +52,12 @@ export class ReviewInboxService implements OnApplicationShutdown {
   async withInboxDetails(
     feedbacks: Feedback[],
   ): Promise<FeedbackWithSavedDraft[]> {
-    if (!this.settings || feedbacks.length === 0) return feedbacks;
+    const versionedFeedbacks = feedbacks.map((feedback) => ({
+      ...feedback,
+      reviewVersion: toReviewDraftInputs(feedback).inputHash,
+    }));
+    if (!this.settings || versionedFeedbacks.length === 0)
+      return versionedFeedbacks;
 
     const { db, sellerId } = this.settings;
     try {
@@ -90,7 +95,7 @@ export class ReviewInboxService implements OnApplicationShutdown {
       const replyStatuses = new Map(
         statuses.map(({ feedbackId, status }) => [feedbackId, status]),
       );
-      return feedbacks.map((feedback) => {
+      return versionedFeedbacks.map((feedback) => {
         const id = feedback.id.trim();
         const replyStatus = replyStatuses.get(id);
         const item = replyStatus ? { ...feedback, replyStatus } : feedback;
@@ -98,7 +103,7 @@ export class ReviewInboxService implements OnApplicationShutdown {
         if (
           !saved ||
           (replyStatus && replyStatus !== 'open') ||
-          saved.inputHash !== toReviewDraftInputs(feedback).inputHash
+          saved.inputHash !== feedback.reviewVersion
         ) {
           return item;
         }
@@ -111,7 +116,7 @@ export class ReviewInboxService implements OnApplicationShutdown {
         operation: 'loadReviewInboxDetails',
         errorType: error instanceof Error ? error.name : 'UnknownError',
       });
-      return feedbacks;
+      return versionedFeedbacks;
     }
   }
 

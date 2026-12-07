@@ -134,6 +134,11 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
                 feedbacks: [],
               }),
             answerFeedback,
+            getFeedbackForDraft: (id: string) =>
+              Promise.resolve({
+                ...(id === review.id ? review : foreign),
+                answer: null,
+              }),
             getFeedbackAnswer: (id: string) =>
               Promise.resolve({
                 id,
@@ -149,19 +154,31 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
     const app = moduleFixture.createNestApplication();
     try {
       await app.init();
-      await request(app.getHttpServer())
+      const view = await request(app.getHttpServer())
         .get('/feedbacks')
         .expect('Cache-Control', 'no-store')
-        .expect(200, {
-          countUnanswered: 3,
-          countArchive: 0,
-          hasNext: false,
-          feedbacks: [
-            { ...review, savedDraft: 'Thank you for your feedback.' },
-            editedReview,
-            foreign,
-          ],
-        });
+        .expect(200);
+      const version = view.body.feedbacks[0].reviewVersion as string;
+      expect(view.body).toMatchObject({
+        countUnanswered: 3,
+        countArchive: 0,
+        hasNext: false,
+        feedbacks: [
+          {
+            ...review,
+            reviewVersion: expect.stringMatching(/^[a-f0-9]{64}$/),
+            savedDraft: 'Thank you for your feedback.',
+          },
+          editedReview,
+          foreign,
+        ],
+      });
+      await request(app.getHttpServer())
+        .post(`/feedbacks/${review.id}/answer`)
+        .send({ text: 'Thank you.', reviewVersion: '0'.repeat(64) })
+        .expect(409)
+        .expect(({ body }) => expect(body.code).toBe('WB_REVIEW_CHANGED'));
+      expect(answerFeedback).not.toHaveBeenCalled();
 
       await pool.query(
         "update reviews set draft_status = 'pending', draft_text = null where seller_id = $1 and feedback_id = $2",
@@ -171,7 +188,7 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
       expect(claim?.feedbackId).toBe(review.id);
       const firstSend = request(app.getHttpServer())
         .post(`/feedbacks/${review.id}/answer`)
-        .send({ text: 'Thank you.' })
+        .send({ text: 'Thank you.', reviewVersion: version })
         .then((response) => response);
       await Promise.race([sending, firstSend]);
       try {

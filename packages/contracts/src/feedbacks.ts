@@ -38,6 +38,14 @@ export const feedbackAnswerSchema = z.strictObject({
 
 export type FeedbackAnswer = z.infer<typeof feedbackAnswerSchema>;
 
+const reviewVersionSchema = z.string().regex(/^[a-f0-9]{64}$/);
+
+export const feedbackAnswerSubmissionSchema = feedbackAnswerSchema.extend({
+  reviewVersion: reviewVersionSchema.optional(),
+});
+
+export type FeedbackAnswerSubmission = z.infer<typeof feedbackAnswerSubmissionSchema>;
+
 export const reviewReplyStatusSchema = z.enum([
   "open",
   "needs_check",
@@ -47,6 +55,7 @@ export const reviewReplyStatusSchema = z.enum([
 export type ReviewReplyStatus = z.infer<typeof reviewReplyStatusSchema>;
 
 const feedbackWithSavedDraftSchema = feedbackSchema.extend({
+  reviewVersion: reviewVersionSchema.optional(),
   savedDraft: feedbackAnswerSchema.shape.text.optional(),
   replyStatus: reviewReplyStatusSchema.optional(),
 });

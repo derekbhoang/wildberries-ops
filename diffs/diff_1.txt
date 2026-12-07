@@ -1,0 +1,731 @@
+git diff
+warning: in the working copy of 'apps/server/src/wildberries/feedbacks.controller.spec.ts', CRLF will be replaced by LF the next time Git touches it
+diff --git a/apps/server/src/db/review-reply-state.ts b/apps/server/src/db/review-reply-state.ts
+index 1cbd31b..1a7526e 100644
+--- a/apps/server/src/db/review-reply-state.ts
++++ b/apps/server/src/db/review-reply-state.ts
+@@ -95,7 +95,7 @@ export async function settleReviewReply(
+   db: ReplyDb,
+   key: ReviewKey,
+   attemptToken: string,
+-  status: 'open' | 'needs_check' | 'submitted',
++  status: 'open' | 'needs_check' | 'submitted' | 'answered',
+ ) {
+   const needsCheck = status === 'needs_check';
+   await db
+diff --git a/apps/server/src/review-inbox/review-inbox.service.ts b/apps/server/src/review-inbox/review-inbox.service.ts
+index 8961731..212d012 100644
+--- a/apps/server/src/review-inbox/review-inbox.service.ts
++++ b/apps/server/src/review-inbox/review-inbox.service.ts
+@@ -52,7 +52,11 @@ export class ReviewInboxService implements OnApplicationShutdown {
+   async withInboxDetails(
+     feedbacks: Feedback[],
+   ): Promise<FeedbackWithSavedDraft[]> {
+-    if (!this.settings || feedbacks.length === 0) return feedbacks;
++    const versioned = feedbacks.map((feedback) => ({
++      ...feedback,
++      reviewVersion: toReviewDraftInputs(feedback).inputHash,
++    }));
++    if (!this.settings || versioned.length === 0) return versioned;
+ 
+     const { db, sellerId } = this.settings;
+     try {
+@@ -90,7 +94,7 @@ export class ReviewInboxService implements OnApplicationShutdown {
+       const replyStatuses = new Map(
+         statuses.map(({ feedbackId, status }) => [feedbackId, status]),
+       );
+-      return feedbacks.map((feedback) => {
++      return versioned.map((feedback) => {
+         const id = feedback.id.trim();
+         const replyStatus = replyStatuses.get(id);
+         const item = replyStatus ? { ...feedback, replyStatus } : feedback;
+@@ -98,7 +102,7 @@ export class ReviewInboxService implements OnApplicationShutdown {
+         if (
+           !saved ||
+           (replyStatus && replyStatus !== 'open') ||
+-          saved.inputHash !== toReviewDraftInputs(feedback).inputHash
++          saved.inputHash !== feedback.reviewVersion
+         ) {
+           return item;
+         }
+@@ -111,7 +115,7 @@ export class ReviewInboxService implements OnApplicationShutdown {
+         operation: 'loadReviewInboxDetails',
+         errorType: error instanceof Error ? error.name : 'UnknownError',
+       });
+-      return feedbacks;
++      return versioned;
+     }
+   }
+ 
+diff --git a/apps/server/src/wildberries/feedbacks.controller.spec.ts b/apps/server/src/wildberries/feedbacks.controller.spec.ts
+index bfde526..83d4024 100644
+--- a/apps/server/src/wildberries/feedbacks.controller.spec.ts
++++ b/apps/server/src/wildberries/feedbacks.controller.spec.ts
+@@ -29,6 +29,7 @@ describe('FeedbacksController', () => {
+   const listUnansweredFeedbacks =
+     vi.fn<WildberriesService['listUnansweredFeedbacks']>();
+   const getFeedbackAnswer = vi.fn<WildberriesService['getFeedbackAnswer']>();
++  const getFeedbackForDraft = vi.fn<WildberriesService['getFeedbackForDraft']>();
+   const answerFeedback = vi.fn<WildberriesService['answerFeedback']>();
+   const page: FeedbacksPage = {
+     countUnanswered: 12,
+@@ -59,6 +60,7 @@ describe('FeedbacksController', () => {
+           useValue: {
+             listUnansweredFeedbacks,
+             getFeedbackAnswer,
++            getFeedbackForDraft,
+             answerFeedback,
+           },
+         },
+@@ -74,6 +76,8 @@ describe('FeedbacksController', () => {
+     listUnansweredFeedbacks.mockResolvedValue(page);
+     getFeedbackAnswer.mockReset();
+     getFeedbackAnswer.mockResolvedValue({ id: 'review-1', answer: null });
++    getFeedbackForDraft.mockReset();
++    getFeedbackForDraft.mockResolvedValue({ ...page.feedbacks[0]!, answer: null });
+     answerFeedback.mockReset();
+     answerFeedback.mockResolvedValue({ status: 'submitted' });
+   });
+@@ -87,7 +91,10 @@ describe('FeedbacksController', () => {
+       .get('/feedbacks')
+       .expect('Content-Type', /json/)
+       .expect(200)
+-      .expect(page);
++      .expect(({ body }) => {
++        expect(body).toMatchObject(page);
++        expect(body.feedbacks[0].reviewVersion).toMatch(/^[0-9a-f]{64}$/);
++      });
+ 
+     expect(listUnansweredFeedbacks).toHaveBeenCalledExactlyOnceWith({
+       take: 50,
+@@ -104,7 +111,7 @@ describe('FeedbacksController', () => {
+     await request(app.getHttpServer())
+       .get(`/feedbacks?${query}`)
+       .expect(200)
+-      .expect(page);
++      .expect(({ body }) => expect(body).toMatchObject(page));
+ 
+     expect(listUnansweredFeedbacks).toHaveBeenCalledExactlyOnceWith(options);
+   });
+@@ -217,6 +224,57 @@ describe('FeedbacksController', () => {
+   });
+ 
+   describe('POST /feedbacks/:id/answer', () => {
++    it('rejects a changed review before posting and accepts its refreshed version', async () => {
++      const inbox = await request(app.getHttpServer()).get('/feedbacks').expect(200);
++      const oldVersion = inbox.body.feedbacks[0].reviewVersion;
++      expect(oldVersion).toMatch(/^[0-9a-f]{64}$/);
++      const edited = { ...page.feedbacks[0]!, text: 'Changed review text' };
++      getFeedbackForDraft.mockResolvedValue({ ...edited, answer: null });
++
++      await request(app.getHttpServer())
++        .post('/feedbacks/review-1/answer')
++        .send({ text: 'Thank you for the feedback.', reviewVersion: oldVersion })
++        .expect(409)
++        .expect(({ body }) => expect(body.code).toBe('WB_REVIEW_CHANGED'));
++      expect(answerFeedback).not.toHaveBeenCalled();
++
++      listUnansweredFeedbacks.mockResolvedValue({ ...page, feedbacks: [edited] });
++      const refreshed = await request(app.getHttpServer()).get('/feedbacks').expect(200);
++      const reviewVersion = refreshed.body.feedbacks[0].reviewVersion;
++      expect(reviewVersion).toEqual(expect.any(String));
++      expect(reviewVersion).not.toBe(oldVersion);
++      await request(app.getHttpServer())
++        .post('/feedbacks/review-1/answer')
++        .send({ text: 'Thank you for the feedback.', reviewVersion })
++        .expect(200);
++      expect(answerFeedback).toHaveBeenCalledExactlyOnceWith('review-1', {
++        text: 'Thank you for the feedback.',
++      });
++    });
++
++    it('blocks an existing Wildberries reply before sending', async () => {
++      getFeedbackForDraft.mockResolvedValueOnce({
++        ...page.feedbacks[0]!,
++        answer: { text: 'Already published.', state: 'wbRu' },
++      });
++      await request(app.getHttpServer())
++        .post('/feedbacks/review-1/answer')
++        .send({ text: 'Thank you for the feedback.' })
++        .expect(409)
++        .expect(({ body }) => expect(body.code).toBe('WB_REPLY_ALREADY_RECORDED'));
++      expect(answerFeedback).not.toHaveBeenCalled();
++    });
++
++    it('reports a failed live lookup without attempting to post the reply', async () => {
++      getFeedbackForDraft.mockRejectedValueOnce(new GatewayTimeoutException());
++      await request(app.getHttpServer())
++        .post('/feedbacks/review-1/answer')
++        .send({ text: 'Thank you for the feedback.' })
++        .expect(502)
++        .expect(({ body }) => expect(body.code).toBe('WB_REVIEW_CHECK_FAILED'));
++      expect(answerFeedback).not.toHaveBeenCalled();
++    });
++
+     it('submits the trimmed reply and returns JSON with HTTP 200', async () => {
+       await request(app.getHttpServer())
+         .post('/feedbacks/%20review-1%20/answer')
+diff --git a/apps/server/src/wildberries/feedbacks.controller.ts b/apps/server/src/wildberries/feedbacks.controller.ts
+index 59a5bf6..a236c6f 100644
+--- a/apps/server/src/wildberries/feedbacks.controller.ts
++++ b/apps/server/src/wildberries/feedbacks.controller.ts
+@@ -12,10 +12,10 @@ import {
+   UsePipes,
+ } from '@nestjs/common';
+ import {
+-  feedbackAnswerSchema,
+   feedbackIdSchema,
+-  type FeedbackAnswer,
++  feedbackReplySubmissionSchema,
+   type FeedbackAnswerResult,
++  type FeedbackReplySubmission,
+   type FeedbacksPageWithDrafts,
+   type TrackedFeedbackAnswerStatus,
+ } from '@wildberries-ops/contracts';
+@@ -46,7 +46,8 @@ export class FeedbacksController {
+   @HttpCode(HttpStatus.OK)
+   answer(
+     @Param('id', { schema: feedbackIdSchema }) id: string,
+-    @Body({ schema: feedbackAnswerSchema }) body: FeedbackAnswer,
++    @Body({ schema: feedbackReplySubmissionSchema })
++    body: FeedbackReplySubmission,
+   ): Promise<FeedbackAnswerResult> {
+     return this.replies.send(id, body);
+   }
+diff --git a/apps/server/src/wildberries/review-replies.service.ts b/apps/server/src/wildberries/review-replies.service.ts
+index 5dc5e73..414f4ff 100644
+--- a/apps/server/src/wildberries/review-replies.service.ts
++++ b/apps/server/src/wildberries/review-replies.service.ts
+@@ -1,6 +1,11 @@
+-import { ConflictException, HttpException, Injectable } from '@nestjs/common';
++import {
++  BadGatewayException,
++  ConflictException,
++  HttpException,
++  Injectable,
++} from '@nestjs/common';
+ import type {
+-  FeedbackAnswer,
++  FeedbackReplySubmission,
+   FeedbacksPageWithDrafts,
+ } from '@wildberries-ops/contracts';
+ import {
+@@ -9,6 +14,7 @@ import {
+   reserveReviewReply,
+   settleReviewReply,
+ } from '../db/review-reply-state.js';
++import { toReviewDraftInputs } from '../feedback-drafts/review-draft-inputs.js';
+ import { ReviewInboxService } from '../review-inbox/review-inbox.service.js';
+ import type { FeedbacksQuery } from './feedbacks-query.schema.js';
+ import { WildberriesService } from './wildberries.service.js';
+@@ -19,6 +25,16 @@ const definiteRejections = new Set([
+   'WB_REPLY_REJECTED',
+ ]);
+ 
++function replyErrorCode(error: unknown) {
++  const response = error instanceof HttpException ? error.getResponse() : null;
++  return response &&
++    typeof response === 'object' &&
++    'code' in response &&
++    typeof response.code === 'string'
++    ? response.code
++    : undefined;
++}
++
+ @Injectable()
+ export class ReviewRepliesService {
+   constructor(
+@@ -27,8 +43,16 @@ export class ReviewRepliesService {
+   ) {}
+ 
+   async list({ take, skip }: FeedbacksQuery): Promise<FeedbacksPageWithDrafts> {
+-    if (!this.inbox.database)
+-      return this.wildberries.listUnansweredFeedbacks({ take, skip });
++    if (!this.inbox.database) {
++      const page = await this.wildberries.listUnansweredFeedbacks({
++        take,
++        skip,
++      });
++      return {
++        ...page,
++        feedbacks: await this.inbox.withInboxDetails(page.feedbacks),
++      };
++    }
+ 
+     const dateTo = Math.floor(Date.now() / 1_000);
+     const feedbacks: FeedbacksPageWithDrafts['feedbacks'] = [];
+@@ -62,9 +86,15 @@ export class ReviewRepliesService {
+     return { ...page, feedbacks, hasNext: false };
+   }
+ 
+-  async send(feedbackId: string, body: FeedbackAnswer) {
++  async send(
++    feedbackId: string,
++    { text, reviewVersion }: FeedbackReplySubmission,
++  ) {
+     const database = this.inbox.database;
+-    if (!database) return this.wildberries.answerFeedback(feedbackId, body);
++    if (!database) {
++      await this.verifyLiveReview(feedbackId, reviewVersion);
++      return this.wildberries.answerFeedback(feedbackId, { text });
++    }
+ 
+     const { db, sellerId } = database;
+     const key = { sellerId, feedbackId };
+@@ -81,17 +111,22 @@ export class ReviewRepliesService {
+       });
+     }
+ 
++    try {
++      await this.verifyLiveReview(feedbackId, reviewVersion);
++    } catch (error) {
++      const status =
++        replyErrorCode(error) === 'WB_REPLY_ALREADY_RECORDED'
++          ? 'answered'
++          : 'open';
++      await settleReviewReply(db, key, attemptToken, status);
++      throw error;
++    }
++
+     let result;
+     try {
+-      result = await this.wildberries.answerFeedback(feedbackId, body);
++      result = await this.wildberries.answerFeedback(feedbackId, { text });
+     } catch (error) {
+-      const response =
+-        error instanceof HttpException ? error.getResponse() : null;
+-      const code =
+-        response && typeof response === 'object' && 'code' in response
+-          ? response.code
+-          : undefined;
+-      const rejected = typeof code === 'string' && definiteRejections.has(code);
++      const rejected = definiteRejections.has(replyErrorCode(error) ?? '');
+       await settleReviewReply(
+         db,
+         key,
+@@ -105,6 +140,43 @@ export class ReviewRepliesService {
+     return result;
+   }
+ 
++  private async verifyLiveReview(
++    feedbackId: string,
++    reviewVersion: string | undefined,
++  ) {
++    let live;
++    try {
++      live = await this.wildberries.getFeedbackForDraft(feedbackId);
++    } catch (error) {
++      const code = replyErrorCode(error);
++      if (code === 'WB_ACCESS_DENIED' || code === 'WB_RATE_LIMITED')
++        throw error;
++
++      throw new BadGatewayException({
++        code: 'WB_REVIEW_CHECK_FAILED',
++        message: 'Could not verify the review on Wildberries before sending.',
++      });
++    }
++
++    if (live.answer !== null) {
++      throw new ConflictException({
++        code: 'WB_REPLY_ALREADY_RECORDED',
++        message: 'A reply already exists on Wildberries for this review.',
++      });
++    }
++
++    if (
++      reviewVersion !== undefined &&
++      toReviewDraftInputs(live).inputHash !== reviewVersion
++    ) {
++      throw new ConflictException({
++        code: 'WB_REVIEW_CHANGED',
++        message:
++          'The review changed on Wildberries. Review the update before sending.',
++      });
++    }
++  }
++
+   check(feedbackId: string) {
+     const database = this.inbox.database;
+     if (!database) return this.wildberries.getFeedbackAnswer(feedbackId);
+diff --git a/apps/server/test/wildberries-feedback-cooldown.e2e-spec.ts b/apps/server/test/wildberries-feedback-cooldown.e2e-spec.ts
+index 9507a4c..f4c83c3 100644
+--- a/apps/server/test/wildberries-feedback-cooldown.e2e-spec.ts
++++ b/apps/server/test/wildberries-feedback-cooldown.e2e-spec.ts
+@@ -86,6 +86,7 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
+       ...changed,
+       text: 'The fit was worse than expected.',
+     };
++    const liveReviews = [review, editedReview, foreign];
+     let signalSending!: () => void;
+     let releaseSend!: () => void;
+     const sending = new Promise<void>((resolve) => {
+@@ -125,7 +126,7 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
+               Promise.resolve({
+                 countUnanswered: 3,
+                 countArchive: 0,
+-                feedbacks: [review, editedReview, foreign],
++                feedbacks: liveReviews,
+               }),
+             listUnansweredFeedbacksInWindow: () =>
+               Promise.resolve({
+@@ -134,6 +135,17 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
+                 feedbacks: [],
+               }),
+             answerFeedback,
++            getFeedbackForDraft: (id: string) =>
++              Promise.resolve({
++                ...(liveReviews.find((item) => item.id === id) ?? {
++                  ...review,
++                  id,
++                }),
++                answer:
++                  id === 'answered-externally'
++                    ? { text: 'Already published.', state: 'wbRu' }
++                    : null,
++              }),
+             getFeedbackAnswer: (id: string) =>
+               Promise.resolve({
+                 id,
+@@ -149,19 +161,36 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
+     const app = moduleFixture.createNestApplication();
+     try {
+       await app.init();
+-      await request(app.getHttpServer())
++      const inbox = await request(app.getHttpServer())
+         .get('/feedbacks')
+         .expect('Cache-Control', 'no-store')
+-        .expect(200, {
+-          countUnanswered: 3,
+-          countArchive: 0,
+-          hasNext: false,
+-          feedbacks: [
+-            { ...review, savedDraft: 'Thank you for your feedback.' },
+-            editedReview,
+-            foreign,
+-          ],
+-        });
++        .expect(200);
++      expect(inbox.body).toMatchObject({
++        countUnanswered: 3,
++        countArchive: 0,
++        hasNext: false,
++        feedbacks: [
++          { ...review, savedDraft: 'Thank you for your feedback.' },
++          editedReview,
++          foreign,
++        ],
++      });
++
++      await request(app.getHttpServer())
++        .post(`/feedbacks/${review.id}/answer`)
++        .send({ text: 'Thank you.', reviewVersion: 'stale-version' })
++        .expect(409)
++        .expect(({ body }) => expect(body.code).toBe('WB_REVIEW_CHANGED'));
++      await request(app.getHttpServer())
++        .post('/feedbacks/answered-externally/answer')
++        .send({ text: 'Thank you.' })
++        .expect(409);
++      const answered = await pool.query(
++        'select status from review_reply_states where seller_id = $1 and feedback_id = $2',
++        [sellerId, 'answered-externally'],
++      );
++      expect(answered.rows).toEqual([{ status: 'answered' }]);
++      expect(answerFeedback).not.toHaveBeenCalled();
+ 
+       await pool.query(
+         "update reviews set draft_status = 'pending', draft_text = null where seller_id = $1 and feedback_id = $2",
+@@ -171,7 +200,10 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
+       expect(claim?.feedbackId).toBe(review.id);
+       const firstSend = request(app.getHttpServer())
+         .post(`/feedbacks/${review.id}/answer`)
+-        .send({ text: 'Thank you.' })
++        .send({
++          text: 'Thank you.',
++          reviewVersion: inbox.body.feedbacks[0].reviewVersion,
++        })
+         .then((response) => response);
+       await Promise.race([sending, firstSend]);
+       try {
+diff --git a/apps/web/src/app/actions/feedbacks.ts b/apps/web/src/app/actions/feedbacks.ts
+index 633a763..3e3b1a8 100644
+--- a/apps/web/src/app/actions/feedbacks.ts
++++ b/apps/web/src/app/actions/feedbacks.ts
+@@ -23,6 +23,8 @@ const failureMessages: Record<AnswerFeedbackFailure["reason"], string> = {
+   "already-answered": "A reply was already recorded for this review.",
+   "rate-limited": "Wildberries has temporarily limited requests. Wait before sending again.",
+   rejected: "Wildberries rejected the reply. Review the text before sending again.",
++  "review-changed": "The review changed on Wildberries. Wait for the updated review before sending.",
++  "review-check-failed": "We couldn’t verify the review on Wildberries. Try sending again shortly.",
+   "submission-unknown":
+     "We couldn’t confirm whether your reply was submitted. Check the review before sending again.",
+ };
+@@ -34,6 +36,7 @@ export async function answerFeedbackAction(
+ ): Promise<AnswerFeedbackActionState> {
+   const result = await answerFeedback(feedbackId, {
+     text: formData.get("text"),
++    reviewVersion: formData.get("reviewVersion") ?? undefined,
+   });
+ 
+   if (!result.ok) {
+diff --git a/apps/web/src/components/feedbacks/reply-composer.tsx b/apps/web/src/components/feedbacks/reply-composer.tsx
+index f907921..d37117a 100644
+--- a/apps/web/src/components/feedbacks/reply-composer.tsx
++++ b/apps/web/src/components/feedbacks/reply-composer.tsx
+@@ -21,6 +21,7 @@ type ComposerState = (
+ ) & {
+   retryAt?: number;
+   needsStatusCheck?: boolean;
++  rejectedReviewVersion?: string;
+ };
+ 
+ const initialState = { status: "idle", message: "" } satisfies ComposerState;
+@@ -28,6 +29,7 @@ const replyLengthMessage = "Enter a reply between 2 and 5,000 characters.";
+ 
+ type ReplyComposerProps = {
+   feedbackId: string;
++  reviewVersion?: string;
+   savedDraft?: string;
+   replyStatus?: ReviewReplyStatus;
+   /** Supply a Server Action to enable AI drafting. */
+@@ -38,8 +40,17 @@ export default function ReplyComposer(props: ReplyComposerProps) {
+   return <ReviewReplyComposer key={props.feedbackId} {...props} />;
+ }
+ 
++function needsUpdatedReview(state: ComposerState, reviewVersion?: string) {
++  return (
++    state.status === "error" &&
++    state.reason === "review-changed" &&
++    state.rejectedReviewVersion === reviewVersion
++  );
++}
++
+ function ReviewReplyComposer({
+   feedbackId,
++  reviewVersion,
+   savedDraft,
+   replyStatus,
+   generateDraftAction,
+@@ -58,6 +69,7 @@ function ReviewReplyComposer({
+         alreadyAnswered ||
+         previousState.status === "submitted" ||
+         previousState.status === "answered" ||
++        needsUpdatedReview(previousState, reviewVersion) ||
+         (previousState.retryAt !== undefined &&
+           Date.now() < previousState.retryAt)
+       ) {
+@@ -100,6 +112,15 @@ function ReviewReplyComposer({
+         setText("");
+         startTransition(() => router.refresh());
+       }
++      if (result.status === "error" && result.reason === "review-changed") {
++        const attemptedVersion = formData.get("reviewVersion");
++        startTransition(() => router.refresh());
++        return {
++          ...result,
++          rejectedReviewVersion:
++            typeof attemptedVersion === "string" ? attemptedVersion : undefined,
++        };
++      }
+       if (result.status === "error" && result.reason === "already-answered") {
+         setAlreadyAnswered(true);
+       }
+@@ -151,11 +172,15 @@ function ReviewReplyComposer({
+     state.needsStatusCheck === true ||
+     (replyStatus === "needs_check" && state.status !== "unanswered");
+   const answered = alreadyAnswered || state.status === "answered";
++  const waitingForReview = needsUpdatedReview(state, reviewVersion);
+ 
+   if (state.status === "submitted") return null;
+ 
+   return (
+     <form action={formAction} aria-busy={pending} className="space-y-3">
++      {reviewVersion !== undefined && (
++        <input type="hidden" name="reviewVersion" value={reviewVersion} />
++      )}
+       <label htmlFor={inputId} className="block text-sm font-medium">
+         Reply
+       </label>
+@@ -205,7 +230,9 @@ function ReviewReplyComposer({
+ 
+       {state.status === "error" && (
+         <p role="alert" className="text-sm text-destructive">
+-          {state.message}
++          {state.reason === "review-changed" && !waitingForReview
++            ? "Review updated. Read it before sending your reply."
++            : state.message}
+         </p>
+       )}
+       {state.status === "idle" && needsStatusCheck && (
+@@ -235,7 +262,9 @@ function ReviewReplyComposer({
+           type="submit"
+           name="intent"
+           value="send"
+-          disabled={pending || !valid || coolingDown || needsStatusCheck || answered}
++          disabled={
++            pending || !valid || coolingDown || needsStatusCheck || answered || waitingForReview
++          }
+         >
+           {pending && !needsStatusCheck ? "Sending…" : "Send reply"}
+         </Button>
+diff --git a/apps/web/src/components/feedbacks/reviews-content.spec.tsx b/apps/web/src/components/feedbacks/reviews-content.spec.tsx
+index b4cf584..342bea6 100644
+--- a/apps/web/src/components/feedbacks/reviews-content.spec.tsx
++++ b/apps/web/src/components/feedbacks/reviews-content.spec.tsx
+@@ -146,6 +146,44 @@ describe("Review inbox", () => {
+     expect(refresh).toHaveBeenCalledTimes(1);
+   });
+ 
++  it("keeps reply edits and waits for the refreshed review after a version conflict", async () => {
++    const queueReview = (reviewVersion: string, text: string) => {
++      fetchMock.mockResolvedValueOnce(Response.json({
++        countUnanswered: 1,
++        countArchive: 0,
++        feedbacks: [{ ...feedback, reviewVersion, text }],
++      }));
++    };
++    fetchMock.mockReset();
++    queueReview("old-version", "Great coffee.");
++    fetchMock.mockResolvedValueOnce(Response.json({ code: "WB_REVIEW_CHANGED" }, { status: 409 }));
++    const view = await renderInbox();
++    const reply = enterManualReply();
++    const send = screen.getByRole<HTMLButtonElement>("button", { name: "Send reply" });
++    fireEvent.click(send);
++    await screen.findByText(/review changed on wildberries/i);
++    expect(reply.value).toBe(manualText);
++    expect(send.disabled).toBe(true);
++    expect(refresh).toHaveBeenCalledTimes(1);
++    expect(fetchMock).toHaveBeenNthCalledWith(2, expect.any(URL), expect.objectContaining({
++      body: JSON.stringify({ text: manualText, reviewVersion: "old-version" }),
++    }));
++
++    queueReview("new-version", "The coffee tasted different this time.");
++    view.rerender(<ReplyNotifications>{await ReviewResults({ page: 1 })}</ReplyNotifications>);
++    expect(screen.getByText("The coffee tasted different this time.")).toBeTruthy();
++    expect(reply.value).toBe(manualText);
++    expect(send.disabled).toBe(false);
++    expect(fetchMock).toHaveBeenCalledTimes(3);
++
++    fetchMock.mockResolvedValueOnce(Response.json({ status: "submitted" }));
++    fireEvent.click(send);
++    await screen.findByText("Reply submitted.");
++    expect(fetchMock).toHaveBeenNthCalledWith(4, expect.any(URL), expect.objectContaining({
++      body: JSON.stringify({ text: manualText, reviewVersion: "new-version" }),
++    }));
++  });
++
+   it("loads saved drafts and refreshes the preview without overwriting edits", async () => {
+     const queueReview = (savedDraft: string) => {
+       fetchMock.mockResolvedValueOnce(
+diff --git a/apps/web/src/components/feedbacks/reviews-content.tsx b/apps/web/src/components/feedbacks/reviews-content.tsx
+index 4b4997c..c0f1489 100644
+--- a/apps/web/src/components/feedbacks/reviews-content.tsx
++++ b/apps/web/src/components/feedbacks/reviews-content.tsx
+@@ -121,6 +121,7 @@ function ReviewCard({ review }: { review: FeedbackWithSavedDraft }) {
+ 
+       <ReplyComposer
+         feedbackId={review.id}
++        reviewVersion={review.reviewVersion}
+         replyStatus={review.replyStatus}
+         savedDraft={review.savedDraft}
+         generateDraftAction={generateFeedbackDraftAction}
+diff --git a/apps/web/src/lib/feedbacks.ts b/apps/web/src/lib/feedbacks.ts
+index c74a7a8..ffbe194 100644
+--- a/apps/web/src/lib/feedbacks.ts
++++ b/apps/web/src/lib/feedbacks.ts
+@@ -2,10 +2,10 @@ import "server-only";
+ 
+ import { unstable_rethrow } from "next/navigation";
+ import {
+-  feedbackAnswerSchema,
+   trackedFeedbackAnswerStatusSchema,
+   feedbackDraftSchema,
+   feedbackIdSchema,
++  feedbackReplySubmissionSchema,
+   feedbacksPageWithDraftsSchema,
+   type FeedbackAnswerResult,
+   type TrackedFeedbackAnswerStatus,
+@@ -146,7 +146,13 @@ export type AnswerFeedbackResult =
+     }
+   | {
+       ok: false;
+-      reason: "access-denied" | "already-answered" | "rejected" | "submission-unknown";
++      reason:
++        | "access-denied"
++        | "already-answered"
++        | "rejected"
++        | "review-changed"
++        | "review-check-failed"
++        | "submission-unknown";
+     };
+ 
+ export async function answerFeedback(
+@@ -162,7 +168,7 @@ export async function answerFeedback(
+     };
+   }
+ 
+-  const parsedAnswer = feedbackAnswerSchema.safeParse(input);
++  const parsedAnswer = feedbackReplySubmissionSchema.safeParse(input);
+   if (!parsedAnswer.success) {
+     return {
+       ok: false,
+@@ -197,7 +203,7 @@ export async function answerFeedback(
+       body: JSON.stringify(parsedAnswer.data),
+       cache: "no-store",
+       redirect: "error",
+-      signal: AbortSignal.timeout(15_000),
++      signal: AbortSignal.timeout(25_000),
+     });
+ 
+     body = await response.json();
+@@ -239,6 +245,14 @@ export async function answerFeedback(
+     return { ok: false, reason: "already-answered" };
+   }
+ 
++  if (response.status === 409 && hasCode(body, "WB_REVIEW_CHANGED")) {
++    return { ok: false, reason: "review-changed" };
++  }
++
++  if (response.status === 502 && hasCode(body, "WB_REVIEW_CHECK_FAILED")) {
++    return { ok: false, reason: "review-check-failed" };
++  }
++
+   if (response.status === 400) {
+     return {
+       ok: false,
+diff --git a/packages/contracts/src/feedbacks.ts b/packages/contracts/src/feedbacks.ts
+index dc2a705..ef7f62b 100644
+--- a/packages/contracts/src/feedbacks.ts
++++ b/packages/contracts/src/feedbacks.ts
+@@ -38,6 +38,14 @@ export const feedbackAnswerSchema = z.strictObject({
+ 
+ export type FeedbackAnswer = z.infer<typeof feedbackAnswerSchema>;
+ 
++const reviewVersionSchema = z.string().min(1).max(128);
++
++export const feedbackReplySubmissionSchema = feedbackAnswerSchema.extend({
++  reviewVersion: reviewVersionSchema.optional(),
++});
++
++export type FeedbackReplySubmission = z.infer<typeof feedbackReplySubmissionSchema>;
++
+ export const reviewReplyStatusSchema = z.enum([
+   "open",
+   "needs_check",
+@@ -49,6 +57,7 @@ export type ReviewReplyStatus = z.infer<typeof reviewReplyStatusSchema>;
+ const feedbackWithSavedDraftSchema = feedbackSchema.extend({
+   savedDraft: feedbackAnswerSchema.shape.text.optional(),
+   replyStatus: reviewReplyStatusSchema.optional(),
++  reviewVersion: reviewVersionSchema.optional(),
+ });
+ 
+ // Public response returned by GET /feedbacks.
+@@ -63,7 +72,7 @@ export type FeedbacksPageWithDrafts = z.infer<typeof feedbacksPageWithDraftsSche
+ export const reviewInboxPageSchema = z.strictObject({
+   feedbacks: z.array(
+     feedbackSchema.extend({
+-      reviewVersion: z.string().min(1),
++      reviewVersion: reviewVersionSchema,
+       replyStatus: reviewReplyStatusSchema.optional(),
+       draft: z.discriminatedUnion("status", [
+         z.object({
+(END)

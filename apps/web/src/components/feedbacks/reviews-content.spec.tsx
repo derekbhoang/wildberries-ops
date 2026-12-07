@@ -146,6 +146,47 @@ describe("Review inbox", () => {
     expect(refresh).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps the reply after a version conflict and lets the seller approve the refreshed review", async () => {
+    const oldVersion = "a".repeat(64);
+    const newVersion = "b".repeat(64);
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValueOnce(Response.json({
+      countUnanswered: 1,
+      countArchive: 0,
+      feedbacks: [{ ...feedback, reviewVersion: oldVersion }],
+    }));
+    fetchMock.mockResolvedValueOnce(Response.json({ code: "WB_REVIEW_CHANGED" }, { status: 409 }));
+    const view = await renderInbox();
+    const reply = enterManualReply();
+    const send = screen.getByRole<HTMLButtonElement>("button", { name: "Send reply" });
+    fireEvent.click(send);
+    const conflict = await screen.findByRole("alert");
+    expect(conflict.textContent).toMatch(/review changed/i);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(send.disabled).toBe(true);
+    expect(reply.value).toBe(manualText);
+    expect(fetchMock).toHaveBeenNthCalledWith(2, new URL(`http://api.test/feedbacks/${feedbackId}/answer`),
+      expect.objectContaining({ body: JSON.stringify({ text: manualText, reviewVersion: oldVersion }) }));
+
+    fetchMock.mockResolvedValueOnce(Response.json({
+      countUnanswered: 1,
+      countArchive: 0,
+      feedbacks: [{ ...feedback, text: "The coffee arrived damaged.", reviewVersion: newVersion }],
+    }));
+    view.rerender(<ReplyNotifications>{await ReviewResults({ page: 1 })}</ReplyNotifications>);
+    expect(screen.getByText("The coffee arrived damaged.")).toBeTruthy();
+    expect(screen.getByText("Review updated. Read it before sending your reply.")).toBeTruthy();
+    expect(reply.value).toBe(manualText);
+    expect(send.disabled).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    fetchMock.mockResolvedValueOnce(Response.json({ status: "submitted" }));
+    fireEvent.click(send);
+    await screen.findByText("Reply submitted.");
+    expect(fetchMock).toHaveBeenNthCalledWith(4, new URL(`http://api.test/feedbacks/${feedbackId}/answer`),
+      expect.objectContaining({ body: JSON.stringify({ text: manualText, reviewVersion: newVersion }) }));
+  });
+
   it("loads saved drafts and refreshes the preview without overwriting edits", async () => {
     const queueReview = (savedDraft: string) => {
       fetchMock.mockResolvedValueOnce(
