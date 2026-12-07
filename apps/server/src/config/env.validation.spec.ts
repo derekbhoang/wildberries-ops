@@ -21,19 +21,22 @@ describe('envSchema', () => {
       PORT: 3000,
       REVIEW_RESCAN_LOOKBACK_DAYS: 7,
       REVIEW_RESCAN_INTERVAL_MINUTES: 360,
+      REVIEW_RESCAN_REQUEST_INTERVAL_MINUTES: 1,
       REVIEW_DRAFT_WORKER_ENABLED: false,
     });
   });
 
-  it('accepts a configured rescan lookback and interval', () => {
+  it('accepts a configured rescan lookback and intervals', () => {
     const config = envSchema.parse({
       ...env,
       REVIEW_RESCAN_LOOKBACK_DAYS: '14',
       REVIEW_RESCAN_INTERVAL_MINUTES: '120',
+      REVIEW_RESCAN_REQUEST_INTERVAL_MINUTES: '3',
     });
     expect(config).toMatchObject({
       REVIEW_RESCAN_LOOKBACK_DAYS: 14,
       REVIEW_RESCAN_INTERVAL_MINUTES: 120,
+      REVIEW_RESCAN_REQUEST_INTERVAL_MINUTES: 3,
     });
   });
 

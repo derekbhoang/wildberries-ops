@@ -6,6 +6,7 @@ import type { Env } from './config/env.validation.js';
 import { WildberriesService } from './wildberries/wildberries.service.js';
 import { ReviewRepliesService } from './wildberries/review-replies.service.js';
 import {
+  rescanReviewPage,
   ReviewSyncRangeOverflowError,
   syncReviewPages,
 } from './db/review-sync-pages.js';
@@ -18,6 +19,11 @@ export class ReviewSyncScheduler implements OnApplicationShutdown {
     pool: Pool;
     sellerId: string;
     intervalMinutes: number;
+    rescan: {
+      lookbackDays: number;
+      intervalMinutes: number;
+      requestIntervalMinutes: number;
+    };
   };
 
   constructor(
@@ -42,6 +48,18 @@ export class ReviewSyncScheduler implements OnApplicationShutdown {
       pool: new Pool({ connectionString, connectionTimeoutMillis: 5_000 }),
       sellerId,
       intervalMinutes,
+      rescan: {
+        lookbackDays: config.get('REVIEW_RESCAN_LOOKBACK_DAYS', {
+          infer: true,
+        }),
+        intervalMinutes: config.get('REVIEW_RESCAN_INTERVAL_MINUTES', {
+          infer: true,
+        }),
+        requestIntervalMinutes: config.get(
+          'REVIEW_RESCAN_REQUEST_INTERVAL_MINUTES',
+          { infer: true },
+        ),
+      },
     };
   }
 
@@ -51,7 +69,8 @@ export class ReviewSyncScheduler implements OnApplicationShutdown {
   })
   async tick(): Promise<void> {
     if (!this.settings) return;
-    const { pool, sellerId, intervalMinutes } = this.settings;
+    const { pool, sellerId, intervalMinutes, rescan } = this.settings;
+    let operation = 'scheduledReviewSync';
 
     try {
       const result = await syncReviewPages(
@@ -61,20 +80,34 @@ export class ReviewSyncScheduler implements OnApplicationShutdown {
         intervalMinutes,
       );
       if (result) {
-        this.logger.log({ operation: 'scheduledReviewSync', ...result });
+        this.logger.log({ operation, ...result });
         await this.replies.reconcile();
+        return;
       }
+
+      operation = 'scheduledReviewRescan';
+      const rescanned = await rescanReviewPage(
+        pool,
+        this.wildberries,
+        sellerId,
+        {
+          ...rescan,
+          // Recheck priority under the seller lock after attempting primary sync.
+          requirePrimaryIdle: true,
+        },
+      );
+      if (rescanned) this.logger.log({ operation, ...rescanned });
     } catch (error) {
       if (error instanceof WildberriesFeedbackCooldownError) {
         this.logger.debug({
-          operation: 'scheduledReviewSyncDeferred',
+          operation: `${operation}Deferred`,
           retryNotBefore: error.retryNotBefore,
         });
         return;
       }
       if (error instanceof ReviewSyncRangeOverflowError) {
         this.logger.error({
-          operation: 'scheduledReviewSync',
+          operation,
           code: 'REVIEW_SYNC_RANGE_OVERFLOW',
           message: error.message,
           ...error.range,
@@ -83,7 +116,7 @@ export class ReviewSyncScheduler implements OnApplicationShutdown {
       }
 
       this.logger.error({
-        operation: 'scheduledReviewSync',
+        operation,
         errorType: error instanceof Error ? error.name : 'UnknownError',
       });
     }

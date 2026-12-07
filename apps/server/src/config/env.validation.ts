@@ -28,6 +28,7 @@ export const envSchema = z.object({
     .pipe(z.number().max(30))
     .default(7),
   REVIEW_RESCAN_INTERVAL_MINUTES: positiveIntegerSetting.default(360),
+  REVIEW_RESCAN_REQUEST_INTERVAL_MINUTES: positiveIntegerSetting.default(1),
   REVIEW_DRAFT_WORKER_ENABLED: z
     .enum(['true', 'false'])
     .transform((value) => value === 'true')

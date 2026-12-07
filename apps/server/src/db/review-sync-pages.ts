@@ -17,7 +17,12 @@ import {
   withReviewSyncWindow,
   type ReviewSyncWindow,
 } from './review-sync-window.js';
-import { reviews, reviewSyncState, type ReviewSyncRange } from './schema.js';
+import {
+  reviewRescanState,
+  reviews,
+  reviewSyncState,
+  type ReviewSyncRange,
+} from './schema.js';
 import { withWildberriesFeedbackCooldown } from './wildberries-feedback-cooldown.js';
 
 type ReviewSource = Pick<WildberriesService, 'listUnansweredFeedbacksInWindow'>;
@@ -242,18 +247,41 @@ export function rescanReviewPage(
   {
     lookbackDays,
     intervalMinutes,
-  }: { lookbackDays: number; intervalMinutes: number },
+    requestIntervalMinutes,
+    requirePrimaryIdle,
+  }: {
+    lookbackDays: number;
+    intervalMinutes: number;
+    requestIntervalMinutes?: number;
+    requirePrimaryIdle?: boolean;
+  },
 ) {
   return withReviewSyncLock(
     pool,
     sellerId,
     async (db) => {
-      const sweep = await openReviewRescanWindow(db, sellerId, lookbackDays);
+      const sweep = await openReviewRescanWindow(
+        db,
+        sellerId,
+        lookbackDays,
+        requirePrimaryIdle,
+      );
       if (!sweep) return null;
 
       const [range, ...remaining] = sweep.pendingRanges;
       if (!range)
         throw new Error('The active review rescan has no pending ranges.');
+
+      if (requestIntervalMinutes !== undefined) {
+        // Reserve the request before calling Wildberries so failed attempts
+        // count toward the budget and other workers observe the same delay.
+        await db
+          .update(reviewRescanState)
+          .set({
+            nextRunAt: sql`statement_timestamp() + make_interval(mins => ${requestIntervalMinutes}::int)`,
+          })
+          .where(eq(reviewRescanState.sellerId, sellerId));
+      }
 
       const result = await scanReviewRange(
         db,

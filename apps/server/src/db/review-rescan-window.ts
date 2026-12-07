@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { and, eq, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, eq, gt, isNull, lte, or, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { REVIEW_SYNC_INITIAL_TAKE } from './review-sync-window.js';
 import {
@@ -15,6 +15,7 @@ export async function openReviewRescanWindow(
   db: Pick<NodePgDatabase, 'select' | 'insert'>,
   sellerId: string,
   lookbackDays: number,
+  requirePrimaryIdle = false,
 ): Promise<ReviewRescanWindow | null> {
   const [state] = await db
     .select({
@@ -27,7 +28,21 @@ export async function openReviewRescanWindow(
       reviewRescanState,
       eq(reviewRescanState.sellerId, reviewSyncState.sellerId),
     )
-    .where(eq(reviewSyncState.sellerId, sellerId));
+    .where(
+      and(
+        eq(reviewSyncState.sellerId, sellerId),
+        or(
+          isNull(reviewRescanState.nextRunAt),
+          lte(reviewRescanState.nextRunAt, sql`statement_timestamp()`),
+        ),
+        requirePrimaryIdle
+          ? and(
+              isNull(reviewSyncState.activeWindowEndS),
+              gt(reviewSyncState.nextRunAt, sql`statement_timestamp()`),
+            )
+          : undefined,
+      ),
+    );
 
   if (!state?.lastSuccessAt) return null;
   if (state.activeSweep) return state.activeSweep;
@@ -88,7 +103,10 @@ export async function saveReviewRescanProgress(
         : {
             activeSweep: null,
             lastSuccessAt: sql`statement_timestamp()`,
-            nextRunAt: sql`statement_timestamp() + make_interval(mins => ${intervalMinutes}::int)`,
+            nextRunAt: sql`greatest(
+              ${reviewRescanState.nextRunAt},
+              statement_timestamp() + make_interval(mins => ${intervalMinutes}::int)
+            )`,
           },
     )
     .where(

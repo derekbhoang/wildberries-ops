@@ -331,6 +331,118 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
     }
   });
 
+  it('uses idle scheduler ticks for one rescan request and prioritizes unfinished primary work', async () => {
+    const sellerId = randomUUID();
+    const nowS = 1_795_000_000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(nowS * 1_000);
+    onTestFinished(() => clock.mockRestore());
+    await drizzle(pool)
+      .insert(reviewSyncState)
+      .values({
+        sellerId,
+        scannedThroughS: nowS - 60,
+        lastSuccessAt: new Date(),
+      });
+
+    const listUnansweredFeedbacksInWindow = vi.fn<
+      WildberriesService['listUnansweredFeedbacksInWindow']
+    >(async () => ({ countUnanswered: 0, countArchive: 0, feedbacks: [] }));
+    const reconcile = vi.fn(async () => {});
+    const config = new ConfigService<Env, true>({
+      DATABASE_URL: testDatabaseUrl,
+      WB_SELLER_ID: sellerId,
+      REVIEW_SYNC_INTERVAL_MINUTES: 15,
+      REVIEW_RESCAN_LOOKBACK_DAYS: 2,
+      REVIEW_RESCAN_INTERVAL_MINUTES: 1,
+      REVIEW_RESCAN_REQUEST_INTERVAL_MINUTES: 3,
+    });
+    const moduleFixture = await Test.createTestingModule({
+      providers: [
+        {
+          provide: WildberriesService,
+          useValue: { listUnansweredFeedbacksInWindow },
+        },
+        { provide: ReviewRepliesService, useValue: { reconcile } },
+      ],
+    }).compile();
+    onTestFinished(() => moduleFixture.close());
+    const createScheduler = () =>
+      new ReviewSyncScheduler(
+        config,
+        moduleFixture.get(WildberriesService),
+        moduleFixture.get(ReviewRepliesService),
+      );
+    const scheduler = createScheduler();
+    const restarted = createScheduler();
+    onTestFinished(async () => {
+      await Promise.all([
+        scheduler.onApplicationShutdown(),
+        restarted.onApplicationShutdown(),
+      ]);
+    });
+
+    await scheduler.tick();
+    expect(reconcile).toHaveBeenCalledTimes(1);
+    expect(listUnansweredFeedbacksInWindow).toHaveBeenCalledExactlyOnceWith({
+      dateFrom: nowS - 661,
+      dateTo: nowS,
+      take: 100,
+      skip: 0,
+    });
+
+    await scheduler.tick();
+    expect(listUnansweredFeedbacksInWindow).toHaveBeenCalledTimes(2);
+    expect(listUnansweredFeedbacksInWindow).toHaveBeenLastCalledWith({
+      dateFrom: nowS - 2 * 86_400 - 1,
+      dateTo: nowS - 86_400,
+      take: 100,
+      skip: 0,
+    });
+
+    await restarted.tick();
+    expect(listUnansweredFeedbacksInWindow).toHaveBeenCalledTimes(2);
+    await pool.query(
+      'update review_rescan_state set next_run_at = now() where seller_id = $1',
+      [sellerId],
+    );
+    await pool.query(
+      'update review_sync_state set active_window_end_s = $1 where seller_id = $2',
+      [nowS + 60, sellerId],
+    );
+    await restarted.tick();
+    expect(listUnansweredFeedbacksInWindow).toHaveBeenCalledTimes(2);
+
+    await pool.query(
+      'update review_sync_state set next_run_at = now() where seller_id = $1',
+      [sellerId],
+    );
+    await restarted.tick();
+    expect(reconcile).toHaveBeenCalledTimes(2);
+    expect(listUnansweredFeedbacksInWindow).toHaveBeenCalledTimes(3);
+    expect(listUnansweredFeedbacksInWindow).toHaveBeenLastCalledWith({
+      dateFrom: nowS - 601,
+      dateTo: nowS + 60,
+      take: 100,
+      skip: 0,
+    });
+
+    await restarted.tick();
+    expect(reconcile).toHaveBeenCalledTimes(2);
+    expect(listUnansweredFeedbacksInWindow).toHaveBeenCalledTimes(4);
+    expect(listUnansweredFeedbacksInWindow).toHaveBeenLastCalledWith({
+      dateFrom: nowS - 86_400 - 1,
+      dateTo: nowS,
+      take: 100,
+      skip: 0,
+    });
+    const { rows } = await pool.query(
+      `select next_run_at > last_success_at + interval '2 minutes' as request_spacing_preserved
+       from review_rescan_state where seller_id = $1`,
+      [sellerId],
+    );
+    expect(rows).toEqual([{ request_spacing_preserved: true }]);
+  });
+
   it('defers a rescan while primary sync holds the seller lock', async () => {
     const sellerId = randomUUID();
     const nowS = Math.floor(Date.now() / 1_000);
