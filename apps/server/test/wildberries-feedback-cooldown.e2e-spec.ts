@@ -58,6 +58,116 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
     await pool?.end();
   });
 
+  it('waits for the first primary sync before opening a rescan', async () => {
+    const { openReviewRescanWindow } =
+      await import('../src/db/review-rescan-window.js');
+    const sellerId = randomUUID();
+    const db = drizzle(pool);
+    await db.insert(reviewSyncState).values({
+      sellerId,
+      scannedThroughS: 1_795_000_000,
+      activeWindowEndS: 1_795_000_100,
+    });
+
+    await expect(openReviewRescanWindow(db, sellerId, 7)).resolves.toBeNull();
+  });
+
+  it('waits for the primary checkpoint to enter the current lookback', async () => {
+    const { openReviewRescanWindow } =
+      await import('../src/db/review-rescan-window.js');
+    const sellerId = randomUUID();
+    const db = drizzle(pool);
+    const nowS = Math.floor(Date.now() / 1_000);
+    await db.insert(reviewSyncState).values({
+      sellerId,
+      scannedThroughS: nowS - 8 * 86_400,
+      lastSuccessAt: new Date(),
+    });
+
+    await expect(openReviewRescanWindow(db, sellerId, 7)).resolves.toBeNull();
+  });
+
+  it('resumes the saved rescan across connections and schedules the next sweep on completion', async () => {
+    const { openReviewRescanWindow, saveReviewRescanProgress } =
+      await import('../src/db/review-rescan-window.js');
+    const sellerId = randomUUID();
+    const nowS = 1_795_000_000;
+    const dateTo = nowS - 7_200;
+    const dateFrom = nowS - 7 * 86_400;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(nowS * 1_000);
+    onTestFinished(() => clock.mockRestore());
+    const db = drizzle(pool);
+    await db.insert(reviewSyncState).values({
+      sellerId,
+      scannedThroughS: dateTo,
+      activeWindowEndS: dateTo + 100,
+      lastSuccessAt: new Date(),
+    });
+
+    const [sweep, concurrentSweep] = await Promise.all([
+      openReviewRescanWindow(db, sellerId, 7),
+      openReviewRescanWindow(db, sellerId, 7),
+    ]);
+    if (!sweep) throw new Error('Expected a rescan to open.');
+    expect(concurrentSweep).toEqual(sweep);
+    expect(sweep).toMatchObject({ dateFrom, dateTo });
+    expect(sweep.pendingRanges).toHaveLength(7);
+    expect(sweep.pendingRanges[0]).toEqual({
+      dateFrom,
+      dateTo: dateFrom + 86_400,
+      take: 100,
+    });
+    expect(sweep.pendingRanges.at(-1)).toEqual({
+      dateFrom: nowS - 86_400,
+      dateTo,
+      take: 100,
+    });
+
+    const remaining = sweep.pendingRanges.slice(1);
+    await saveReviewRescanProgress(db, sellerId, sweep, remaining, 360);
+    const newDateTo = dateTo + 3_600;
+    await pool.query(
+      'update review_sync_state set scanned_through_s = $1, active_window_end_s = null where seller_id = $2',
+      [newDateTo, sellerId],
+    );
+
+    const restarted = new Pool({ connectionString: testDatabaseUrl });
+    try {
+      const restartedDb = drizzle(restarted);
+      const resumed = await openReviewRescanWindow(restartedDb, sellerId, 1);
+      expect(resumed).toEqual({ ...sweep, pendingRanges: remaining });
+      if (!resumed) throw new Error('Expected the saved sweep to resume.');
+      await expect(
+        saveReviewRescanProgress(db, sellerId, sweep, [], 360),
+      ).rejects.toThrow(/checkpoint changed/);
+      await saveReviewRescanProgress(restartedDb, sellerId, resumed, [], 360);
+    } finally {
+      await restarted.end();
+    }
+
+    const { rows } = await pool.query(
+      `select active_sweep,
+              extract(epoch from next_run_at - last_success_at)::integer as delay_seconds
+       from review_rescan_state where seller_id = $1`,
+      [sellerId],
+    );
+    expect(rows).toEqual([{ active_sweep: null, delay_seconds: 21_600 }]);
+    await expect(openReviewRescanWindow(db, sellerId, 1)).resolves.toBeNull();
+    const { rows: primary } = await pool.query(
+      'select scanned_through_s from review_sync_state where seller_id = $1',
+      [sellerId],
+    );
+    expect(primary).toEqual([{ scanned_through_s: String(newDateTo) }]);
+
+    await pool.query(
+      'update review_rescan_state set next_run_at = now() where seller_id = $1',
+      [sellerId],
+    );
+    const next = await openReviewRescanWindow(db, sellerId, 1);
+    expect(next).toMatchObject({ dateFrom: nowS - 86_400, dateTo: newDateTo });
+    expect(next?.id).not.toBe(sweep.id);
+  });
+
   it('only attaches drafts matching the configured seller and current review inputs', async () => {
     const sellerId = randomUUID();
     const otherSellerId = randomUUID();

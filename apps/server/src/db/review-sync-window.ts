@@ -7,6 +7,7 @@ import { checkWildberriesFeedbackCooldown } from './wildberries-feedback-cooldow
 
 const MAX_SYNC_WINDOW_S = 3 * 24 * 60 * 60;
 const REVIEW_SYNC_OVERLAP_S = 10 * 60;
+export const REVIEW_SYNC_INITIAL_TAKE = 100;
 
 export type ReviewSyncWindow = {
   checkpointS: number;

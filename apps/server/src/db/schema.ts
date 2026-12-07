@@ -89,6 +89,20 @@ export type ReviewSyncRange = {
   take: number;
 };
 
+export type ReviewRescanWindow = {
+  id: string;
+  dateFrom: number;
+  dateTo: number;
+  pendingRanges: ReviewSyncRange[];
+};
+
+export const reviewRescanState = pgTable('review_rescan_state', {
+  sellerId: text('seller_id').primaryKey(),
+  activeSweep: jsonb('active_sweep').$type<ReviewRescanWindow>(),
+  nextRunAt: timestamp('next_run_at', { withTimezone: true }),
+  lastSuccessAt: timestamp('last_success_at', { withTimezone: true }),
+});
+
 export const reviewSyncState = pgTable(
   'review_sync_state',
   {

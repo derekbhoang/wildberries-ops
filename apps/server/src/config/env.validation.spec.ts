@@ -19,8 +19,33 @@ describe('envSchema', () => {
     ).toEqual({
       ...env,
       PORT: 3000,
+      REVIEW_RESCAN_LOOKBACK_DAYS: 7,
+      REVIEW_RESCAN_INTERVAL_MINUTES: 360,
       REVIEW_DRAFT_WORKER_ENABLED: false,
     });
+  });
+
+  it('accepts a configured rescan lookback and interval', () => {
+    const config = envSchema.parse({
+      ...env,
+      REVIEW_RESCAN_LOOKBACK_DAYS: '14',
+      REVIEW_RESCAN_INTERVAL_MINUTES: '120',
+    });
+    expect(config).toMatchObject({
+      REVIEW_RESCAN_LOOKBACK_DAYS: 14,
+      REVIEW_RESCAN_INTERVAL_MINUTES: 120,
+    });
+  });
+
+  it('caps the rescan lookback at 30 days', () => {
+    expect(
+      envSchema.safeParse({ ...env, REVIEW_RESCAN_LOOKBACK_DAYS: '30' })
+        .success,
+    ).toBe(true);
+    expect(
+      envSchema.safeParse({ ...env, REVIEW_RESCAN_LOOKBACK_DAYS: '31' })
+        .success,
+    ).toBe(false);
   });
 
   it.each(['WB_API_KEY', 'OPENAI_API_KEY', 'OPENAI_REPLY_MODEL'])(

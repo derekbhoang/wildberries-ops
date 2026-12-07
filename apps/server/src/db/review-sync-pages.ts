@@ -8,13 +8,12 @@ import {
   type WildberriesService,
 } from '../wildberries/wildberries.service.js';
 import {
+  REVIEW_SYNC_INITIAL_TAKE,
   withReviewSyncWindow,
   type ReviewSyncWindow,
 } from './review-sync-window.js';
 import { reviews, reviewSyncState, type ReviewSyncRange } from './schema.js';
 import { withWildberriesFeedbackCooldown } from './wildberries-feedback-cooldown.js';
-
-const INITIAL_PAGE_SIZE = 100;
 
 export class ReviewSyncRangeOverflowError extends Error {
   constructor(readonly range: ReviewSyncRange) {
@@ -162,7 +161,7 @@ export function syncReviewPages(
     async (db, window) => {
       const { dateFrom, dateTo } = window;
       let pendingRanges = window.pendingRanges ?? [
-        { dateFrom, dateTo, take: INITIAL_PAGE_SIZE },
+        { dateFrom, dateTo, take: REVIEW_SYNC_INITIAL_TAKE },
       ];
       let reviewsFetched = 0;
       let pagesFetched = 0;
