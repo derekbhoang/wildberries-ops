@@ -41,12 +41,15 @@ export class WildberriesService {
   async listUnansweredFeedbacks({
     take = 50,
     skip,
-  }: { take?: number; skip?: number } = {}): Promise<FeedbacksPage> {
+    dateTo = Math.floor(Date.now() / 1_000),
+  }: {
+    take?: number;
+    skip?: number;
+    dateTo?: number;
+  } = {}): Promise<FeedbacksPage> {
     if (take > 100) {
       throw new BadRequestException('Invalid review pagination');
     }
-
-    const dateTo = Math.floor(Date.now() / 1_000);
 
     return this.listUnansweredFeedbacksInWindow({
       dateFrom: dateTo - FEEDBACK_LOOKBACK_SECONDS,

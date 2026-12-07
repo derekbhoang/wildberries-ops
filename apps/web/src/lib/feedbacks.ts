@@ -3,12 +3,12 @@ import "server-only";
 import { unstable_rethrow } from "next/navigation";
 import {
   feedbackAnswerSchema,
-  feedbackAnswerStatusSchema,
+  trackedFeedbackAnswerStatusSchema,
   feedbackDraftSchema,
   feedbackIdSchema,
   feedbacksPageWithDraftsSchema,
   type FeedbackAnswerResult,
-  type FeedbackAnswerStatus,
+  type TrackedFeedbackAnswerStatus,
   type FeedbackDraft,
   type FeedbacksPageWithDrafts,
 } from "@wildberries-ops/contracts";
@@ -146,7 +146,7 @@ export type AnswerFeedbackResult =
     }
   | {
       ok: false;
-      reason: "access-denied" | "rejected" | "submission-unknown";
+      reason: "access-denied" | "already-answered" | "rejected" | "submission-unknown";
     };
 
 export async function answerFeedback(
@@ -235,6 +235,10 @@ export async function answerFeedback(
     return { ok: false, reason: "rejected" };
   }
 
+  if (response.status === 409 && hasCode(body, "WB_REPLY_ALREADY_RECORDED")) {
+    return { ok: false, reason: "already-answered" };
+  }
+
   if (response.status === 400) {
     return {
       ok: false,
@@ -247,8 +251,8 @@ export async function answerFeedback(
 }
 
 export type GetFeedbackAnswerResult =
-  | { ok: true; data: FeedbackAnswerStatus }
-  | { ok: false; reason: "access-denied" | "unavailable" }
+  | { ok: true; data: TrackedFeedbackAnswerStatus }
+  | { ok: false; reason: "access-denied" | "pending-check" | "unavailable" }
   | { ok: false; reason: "rate-limited"; retryAfterSeconds?: number };
 
 export async function getFeedbackAnswer(
@@ -295,10 +299,15 @@ export async function getFeedbackAnswer(
   }
   if (!response.ok) return { ok: false, reason: "unavailable" };
 
-  const parsed = feedbackAnswerStatusSchema.safeParse(body);
-  return parsed.success && parsed.data.id === parsedId.data
-    ? { ok: true, data: parsed.data }
-    : { ok: false, reason: "unavailable" };
+  const parsed = trackedFeedbackAnswerStatusSchema.safeParse(body);
+  if (!parsed.success || parsed.data.id !== parsedId.data) {
+    return { ok: false, reason: "unavailable" };
+  }
+  const { answer, replyStatus } = parsed.data;
+  if (answer === null && replyStatus && replyStatus !== "open") {
+    return { ok: false, reason: "pending-check" };
+  }
+  return { ok: true, data: parsed.data };
 }
 
 export type GenerateFeedbackDraftResult =

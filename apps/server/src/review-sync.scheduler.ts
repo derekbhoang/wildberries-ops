@@ -4,6 +4,7 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { Pool } from 'pg';
 import type { Env } from './config/env.validation.js';
 import { WildberriesService } from './wildberries/wildberries.service.js';
+import { ReviewRepliesService } from './wildberries/review-replies.service.js';
 import {
   ReviewSyncRangeOverflowError,
   syncReviewPages,
@@ -22,6 +23,7 @@ export class ReviewSyncScheduler implements OnApplicationShutdown {
   constructor(
     config: ConfigService<Env, true>,
     private readonly wildberries: WildberriesService,
+    private readonly replies: ReviewRepliesService,
   ) {
     const intervalMinutes = config.get('REVIEW_SYNC_INTERVAL_MINUTES', {
       infer: true,
@@ -60,6 +62,7 @@ export class ReviewSyncScheduler implements OnApplicationShutdown {
       );
       if (result) {
         this.logger.log({ operation: 'scheduledReviewSync', ...result });
+        await this.replies.reconcile();
       }
     } catch (error) {
       if (error instanceof WildberriesFeedbackCooldownError) {

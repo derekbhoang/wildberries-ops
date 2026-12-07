@@ -5,6 +5,7 @@ import type { Env } from '../config/env.validation.js';
 import { ReviewInboxModule } from '../review-inbox/review-inbox.module.js';
 import { WildberriesService } from './wildberries.service.js';
 import { FeedbacksController } from './feedbacks.controller.js';
+import { ReviewRepliesService } from './review-replies.service.js';
 
 @Module({
   imports: [
@@ -23,7 +24,7 @@ import { FeedbacksController } from './feedbacks.controller.js';
     }),
   ],
   controllers: [FeedbacksController],
-  providers: [WildberriesService],
-  exports: [WildberriesService],
+  providers: [WildberriesService, ReviewRepliesService],
+  exports: [WildberriesService, ReviewRepliesService],
 })
 export class WildberriesModule {}

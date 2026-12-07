@@ -121,6 +121,7 @@ function ReviewCard({ review }: { review: FeedbackWithSavedDraft }) {
 
       <ReplyComposer
         feedbackId={review.id}
+        replyStatus={review.replyStatus}
         savedDraft={review.savedDraft}
         generateDraftAction={generateFeedbackDraftAction}
       />
@@ -177,18 +178,25 @@ export async function ReviewResults({ page }: { page: number }) {
   });
   if (!result.ok) return <ReviewsFailure failure={result} page={page} />;
 
-  const reviews = result.data.feedbacks.slice(0, PAGE_SIZE);
-  const hasNext = result.data.feedbacks.length > PAGE_SIZE && page < MAX_PAGE;
+  const visible = result.data.feedbacks.filter(
+    ({ replyStatus }) => replyStatus !== "submitted" && replyStatus !== "answered",
+  );
+  const reviews = visible.slice(0, PAGE_SIZE);
+  const hasNext =
+    (visible.length > PAGE_SIZE || result.data.hasNext === true) &&
+    page < MAX_PAGE;
 
   return (
     <section aria-label="Review results" className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-muted-foreground">
-        <p>
-          <span className="font-medium text-foreground">
-            {result.data.countUnanswered.toLocaleString("en-AU")}
-          </span>{" "}
-          unanswered reviews in the last 3 days
-        </p>
+        {result.data.hasNext === undefined && (
+          <p>
+            <span className="font-medium text-foreground">
+              {result.data.countUnanswered.toLocaleString("en-AU")}
+            </span>{" "}
+            unanswered reviews in the last 3 days
+          </p>
+        )}
         <p>Dates shown in Sydney time</p>
       </div>
 

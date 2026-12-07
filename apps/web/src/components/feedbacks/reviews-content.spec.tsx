@@ -185,6 +185,38 @@ describe("Review inbox", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
+  it("requires a status check for an uncertain submission after reopening the inbox", async () => {
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValueOnce(
+      Response.json({
+        countUnanswered: 2,
+        countArchive: 0,
+        feedbacks: [
+          { ...feedback, replyStatus: "needs_check" },
+          { ...feedback, id: "submitted-review", replyStatus: "submitted" },
+        ],
+      }),
+    );
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ id: feedbackId, answer: null, replyStatus: "needs_check" }),
+    );
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ id: feedbackId, answer: null, replyStatus: "open" }),
+    );
+
+    await renderInbox();
+    expect(screen.getAllByRole("article")).toHaveLength(1);
+    enterManualReply();
+    const send = screen.getByRole<HTMLButtonElement>("button", { name: "Send reply" });
+    expect(send.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Check reply status" }));
+    await screen.findByText(/confirmed the reply yet/i);
+    expect(send.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Check reply status" }));
+    await screen.findByText(/wildberries currently shows no reply/i);
+    expect(send.disabled).toBe(false);
+  });
+
   it.each([
     {
       scenario: "a draft for another review",

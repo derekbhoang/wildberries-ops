@@ -1,5 +1,6 @@
 import {
   bigint,
+  index,
   integer,
   jsonb,
   pgEnum,
@@ -56,6 +57,32 @@ export const reviews = pgTable(
   ],
 );
 
+export const reviewReplyStatus = pgEnum('review_reply_status', [
+  'open',
+  'needs_check',
+  'submitted',
+  'answered',
+]);
+
+export const reviewReplyStates = pgTable(
+  'review_reply_states',
+  {
+    sellerId: text('seller_id').notNull(),
+    feedbackId: text('feedback_id').notNull(),
+    status: reviewReplyStatus('status').notNull(),
+    attemptToken: uuid('attempt_token'),
+    checkNotBefore: timestamp('check_not_before', { withTimezone: true }),
+    lastCheckedAt: timestamp('last_checked_at', { withTimezone: true }),
+  },
+  (table) => [
+    primaryKey({ columns: [table.sellerId, table.feedbackId] }),
+    index('review_reply_states_check_idx').on(
+      table.sellerId,
+      table.lastCheckedAt,
+    ),
+  ],
+);
+
 export type ReviewSyncRange = {
   dateFrom: number;
   dateTo: number;
@@ -71,7 +98,8 @@ export const reviewSyncState = pgTable(
     pendingRanges: jsonb('pending_ranges').$type<ReviewSyncRange[]>(),
     lastSuccessAt: timestamp('last_success_at', { withTimezone: true }),
     nextRunAt: timestamp('next_run_at', { withTimezone: true }),
-});
+  },
+);
 
 export const wildberriesFeedbackCooldowns = pgTable(
   'wildberries_feedback_cooldowns',

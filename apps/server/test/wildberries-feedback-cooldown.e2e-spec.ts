@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { ServiceUnavailableException } from '@nestjs/common';
+import {
+  BadGatewayException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import type { Feedback } from '@wildberries-ops/contracts';
@@ -9,6 +13,10 @@ import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Pool } from 'pg';
 import request from 'supertest';
 import type { Env } from '../src/config/env.validation.js';
+import {
+  claimReviewDraft,
+  finishReviewDraft,
+} from '../src/db/review-draft-lease.js';
 import { reviews, reviewSyncState } from '../src/db/schema.js';
 import {
   ReviewSyncRangeOverflowError,
@@ -22,7 +30,9 @@ import {
 import type { FeedbackDraftsService } from '../src/feedback-drafts/feedback-drafts.service.js';
 import { ReviewDraftWorker } from '../src/feedback-drafts/review-draft-worker.js';
 import { ReviewInboxService } from '../src/review-inbox/review-inbox.service.js';
+import { ReviewSyncScheduler } from '../src/review-sync.scheduler.js';
 import { FeedbacksController } from '../src/wildberries/feedbacks.controller.js';
+import { ReviewRepliesService } from '../src/wildberries/review-replies.service.js';
 import { WildberriesService } from '../src/wildberries/wildberries.service.js';
 
 const testDatabaseUrl = process.env.WB_TEST_DATABASE_URL;
@@ -76,16 +86,37 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
       ...changed,
       text: 'The fit was worse than expected.',
     };
+    let signalSending!: () => void;
+    let releaseSend!: () => void;
+    const sending = new Promise<void>((resolve) => {
+      signalSending = resolve;
+    });
+    const canFinishSend = new Promise<void>((resolve) => {
+      releaseSend = resolve;
+    });
+    const answerFeedback = vi.fn<WildberriesService['answerFeedback']>(
+      async (id) => {
+        if (id !== review.id) {
+          throw new BadGatewayException({ code: 'WB_SUBMISSION_UNKNOWN' });
+        }
+        signalSending();
+        await canFinishSend;
+        return { status: 'submitted' };
+      },
+    );
+    const config = new ConfigService<Env, true>({
+      DATABASE_URL: testDatabaseUrl,
+      WB_SELLER_ID: sellerId,
+      REVIEW_SYNC_INTERVAL_MINUTES: 15,
+    });
     const moduleFixture = await Test.createTestingModule({
       controllers: [FeedbacksController],
       providers: [
         ReviewInboxService,
+        ReviewRepliesService,
         {
           provide: ConfigService,
-          useValue: new ConfigService<Env, true>({
-            DATABASE_URL: testDatabaseUrl,
-            WB_SELLER_ID: sellerId,
-          }),
+          useValue: config,
         },
         {
           provide: WildberriesService,
@@ -95,6 +126,21 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
                 countUnanswered: 3,
                 countArchive: 0,
                 feedbacks: [review, editedReview, foreign],
+              }),
+            listUnansweredFeedbacksInWindow: () =>
+              Promise.resolve({
+                countUnanswered: 0,
+                countArchive: 0,
+                feedbacks: [],
+              }),
+            answerFeedback,
+            getFeedbackAnswer: (id: string) =>
+              Promise.resolve({
+                id,
+                answer:
+                  id === foreign.id
+                    ? null
+                    : { text: 'A reply on Wildberries.', state: 'published' },
               }),
           },
         },
@@ -109,15 +155,154 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
         .expect(200, {
           countUnanswered: 3,
           countArchive: 0,
+          hasNext: false,
           feedbacks: [
             { ...review, savedDraft: 'Thank you for your feedback.' },
             editedReview,
             foreign,
           ],
         });
+
+      await pool.query(
+        "update reviews set draft_status = 'pending', draft_text = null where seller_id = $1 and feedback_id = $2",
+        [sellerId, review.id],
+      );
+      const claim = await claimReviewDraft(db, sellerId);
+      expect(claim?.feedbackId).toBe(review.id);
+      const firstSend = request(app.getHttpServer())
+        .post(`/feedbacks/${review.id}/answer`)
+        .send({ text: 'Thank you.' })
+        .then((response) => response);
+      await Promise.race([sending, firstSend]);
+      try {
+        await request(app.getHttpServer())
+          .post(`/feedbacks/${review.id}/answer`)
+          .send({ text: 'Duplicate concurrent reply.' })
+          .expect(409);
+        expect(answerFeedback).toHaveBeenCalledTimes(1);
+        await expect(
+          finishReviewDraft(db, claim!, {
+            status: 'ready',
+            feedbackId: review.id,
+            inputHash: claim!.inputHash,
+            text: 'This draft completed after the send started.',
+          }),
+        ).resolves.toBe(false);
+      } finally {
+        releaseSend();
+        const response = await firstSend;
+        expect(response.status).toBe(200);
+        expect(response.body).toEqual({ status: 'submitted' });
+      }
+      await request(app.getHttpServer())
+        .post(`/feedbacks/${foreign.id}/answer`)
+        .send({ text: 'Thank you.' })
+        .expect(502);
+      const afterSending = await request(app.getHttpServer())
+        .get('/feedbacks')
+        .expect(200);
+      expect(afterSending.body).toMatchObject({
+        feedbacks: [
+          { id: editedReview.id },
+          { id: foreign.id, replyStatus: 'needs_check' },
+        ],
+      });
+      const firstPage = await request(app.getHttpServer())
+        .get('/feedbacks?take=1')
+        .expect(200);
+      expect(firstPage.body).toMatchObject({
+        feedbacks: [{ id: editedReview.id }],
+        hasNext: true,
+      });
+      const secondPage = await request(app.getHttpServer())
+        .get('/feedbacks?take=1&skip=1')
+        .expect(200);
+      expect(secondPage.body).toMatchObject({
+        feedbacks: [{ id: foreign.id }],
+        hasNext: false,
+      });
+
+      await request(app.getHttpServer())
+        .post(`/feedbacks/${review.id}/answer`)
+        .send({ text: 'A second reply.' })
+        .expect(409);
+      await request(app.getHttpServer())
+        .post(`/feedbacks/${foreign.id}/answer`)
+        .send({ text: 'A second reply.' })
+        .expect(409);
+      const earlyCheck = await request(app.getHttpServer())
+        .get(`/feedbacks/${foreign.id}/answer`)
+        .expect(200);
+      expect(earlyCheck.body).toMatchObject({
+        answer: null,
+        replyStatus: 'needs_check',
+      });
+      await pool.query(
+        'update review_reply_states set check_not_before = now() where seller_id = $1 and feedback_id = $2',
+        [sellerId, foreign.id],
+      );
+      const checked = await request(app.getHttpServer())
+        .get(`/feedbacks/${foreign.id}/answer`)
+        .expect(200);
+      expect(checked.body).toMatchObject({ answer: null, replyStatus: 'open' });
+
+      const scheduler = new ReviewSyncScheduler(
+        config,
+        app.get(WildberriesService),
+        app.get(ReviewRepliesService),
+      );
+      try {
+        await scheduler.tick();
+      } finally {
+        await scheduler.onApplicationShutdown();
+      }
+      const reconciled = await request(app.getHttpServer())
+        .get('/feedbacks')
+        .expect(200);
+      expect(reconciled.body).toMatchObject({
+        feedbacks: [{ id: foreign.id, replyStatus: 'open' }],
+      });
+      const storedInbox = await app
+        .get(ReviewInboxService)
+        .list({ take: 50, skip: 0 });
+      expect(storedInbox.feedbacks).toEqual([]);
     } finally {
       await app.close();
     }
+  });
+
+  it('backfills legacy skipped reviews as answered for their seller', async () => {
+    const sellerId = randomUUID();
+    const db = drizzle(pool);
+    await db.insert(reviews).values([
+      {
+        sellerId,
+        feedbackId: 'legacy-answered',
+        createdAt: new Date(),
+        rating: 5,
+        inputHash: 'old-hash',
+        draftStatus: 'skipped',
+      },
+      {
+        sellerId,
+        feedbackId: 'legacy-open',
+        createdAt: new Date(),
+        rating: 5,
+        inputHash: 'new-hash',
+      },
+    ]);
+    const migration = await readFile(
+      new URL('../drizzle/0005_review_reply_states.sql', import.meta.url),
+      'utf8',
+    );
+    await pool.query(migration.split('--> statement-breakpoint').at(-1)!);
+    const { rows } = await pool.query(
+      'select feedback_id, status from review_reply_states where seller_id = $1',
+      [sellerId],
+    );
+    expect(rows).toEqual([
+      { feedback_id: 'legacy-answered', status: 'answered' },
+    ]);
   });
 
   it('returns paginated reviews and saved drafts scoped to the configured seller', async () => {

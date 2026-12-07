@@ -20,6 +20,7 @@ export type AnswerFeedbackActionState =
 const failureMessages: Record<AnswerFeedbackFailure["reason"], string> = {
   "invalid-input": "Check the review and enter a reply between 2 and 5,000 characters.",
   "access-denied": "Check your seller connection and API key permissions.",
+  "already-answered": "A reply was already recorded for this review.",
   "rate-limited": "Wildberries has temporarily limited requests. Wait before sending again.",
   rejected: "Wildberries rejected the reply. Review the text before sending again.",
   "submission-unknown":
@@ -59,6 +60,7 @@ export type CheckFeedbackAnswerActionState =
 
 const checkFailureMessages: Record<GetFeedbackAnswerFailure["reason"], string> = {
   "access-denied": "Check your seller connection and API key permissions, then check the reply status again.",
+  "pending-check": "Wildberries hasn’t confirmed the reply yet. Check again shortly.",
   "rate-limited": "Wildberries has temporarily limited requests. Wait before checking again.",
   unavailable: "We couldn't check the reply status. Check again before sending your reply.",
 };

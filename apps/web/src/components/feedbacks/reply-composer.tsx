@@ -1,6 +1,6 @@
 "use client";
 
-import { feedbackAnswerSchema } from "@wildberries-ops/contracts";
+import { feedbackAnswerSchema, type ReviewReplyStatus } from "@wildberries-ops/contracts";
 import { useRouter } from "next/navigation";
 import { startTransition, useActionState, useEffect, useId, useRef, useState } from "react";
 import {
@@ -29,6 +29,7 @@ const replyLengthMessage = "Enter a reply between 2 and 5,000 characters.";
 type ReplyComposerProps = {
   feedbackId: string;
   savedDraft?: string;
+  replyStatus?: ReviewReplyStatus;
   /** Supply a Server Action to enable AI drafting. */
   generateDraftAction?: GenerateReplyDraftAction;
 };
@@ -40,6 +41,7 @@ export default function ReplyComposer(props: ReplyComposerProps) {
 function ReviewReplyComposer({
   feedbackId,
   savedDraft,
+  replyStatus,
   generateDraftAction,
 }: ReplyComposerProps) {
   const inputId = useId();
@@ -63,7 +65,13 @@ function ReviewReplyComposer({
       }
 
       const checking = formData.get("intent") === "check";
-      if (previousState.needsStatusCheck && !checking) return previousState;
+      if (
+        !checking &&
+        (previousState.needsStatusCheck ||
+          (replyStatus === "needs_check" && previousState.status !== "unanswered"))
+      ) {
+        return previousState;
+      }
 
       let result: AnswerFeedbackActionState | CheckFeedbackAnswerActionState;
       try {
@@ -91,6 +99,9 @@ function ReviewReplyComposer({
         notify(result.message);
         setText("");
         startTransition(() => router.refresh());
+      }
+      if (result.status === "error" && result.reason === "already-answered") {
+        setAlreadyAnswered(true);
       }
 
       const needsStatusCheck =
@@ -136,7 +147,9 @@ function ReviewReplyComposer({
   const textError =
     text.length > 0 && !valid ? replyLengthMessage : serverTextError;
 
-  const needsStatusCheck = state.needsStatusCheck === true;
+  const needsStatusCheck =
+    state.needsStatusCheck === true ||
+    (replyStatus === "needs_check" && state.status !== "unanswered");
   const answered = alreadyAnswered || state.status === "answered";
 
   if (state.status === "submitted") return null;
@@ -193,6 +206,11 @@ function ReviewReplyComposer({
       {state.status === "error" && (
         <p role="alert" className="text-sm text-destructive">
           {state.message}
+        </p>
+      )}
+      {state.status === "idle" && needsStatusCheck && (
+        <p role="status" className="text-sm text-muted-foreground">
+          Check the previous reply’s status before sending.
         </p>
       )}
 

@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { and, eq, gt, sql } from 'drizzle-orm';
+import { and, eq, gt, notExists, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { PgUpdateSetSource } from 'drizzle-orm/pg-core';
 import type { WorkerFeedbackDraftResult } from '../feedback-drafts/feedback-drafts.service.js';
-import { reviews } from './schema.js';
+import { recordAnsweredReview } from './review-reply-state.js';
+import { reviews, reviewReplyStates } from './schema.js';
 
 type DraftDb = Pick<NodePgDatabase, 'execute' | 'transaction'>;
 
@@ -24,6 +25,12 @@ export async function claimReviewDraft(
       select seller_id, feedback_id
       from ${reviews}
       where seller_id = ${sellerId}
+        and not exists (
+          select 1 from ${reviewReplyStates}
+          where ${reviewReplyStates.sellerId} = ${reviews.sellerId}
+            and ${reviewReplyStates.feedbackId} = ${reviews.feedbackId}
+            and ${reviewReplyStates.status} <> 'open'
+        )
         and (
           (draft_status = 'pending' and (
             draft_next_attempt_at is null
@@ -88,9 +95,29 @@ async function updateClaimedReview(
         draftLeaseToken: null,
         draftLeaseExpiresAt: null,
       })
-      .where(and(ownsClaim, gt(reviews.draftLeaseExpiresAt, sql`clock_timestamp()`)))
+      .where(
+        and(
+          ownsClaim,
+          gt(reviews.draftLeaseExpiresAt, sql`clock_timestamp()`),
+          notExists(
+            tx
+              .select({ id: reviewReplyStates.feedbackId })
+              .from(reviewReplyStates)
+              .where(
+                and(
+                  eq(reviewReplyStates.sellerId, claim.sellerId),
+                  eq(reviewReplyStates.feedbackId, claim.feedbackId),
+                  sql`${reviewReplyStates.status} <> 'open'`,
+                ),
+              ),
+          ),
+        ),
+      )
       .returning({ id: reviews.feedbackId });
 
+    if (updated && values.draftStatus === 'skipped') {
+      await recordAnsweredReview(tx, claim.sellerId, claim.feedbackId);
+    }
     return updated !== undefined;
   });
 }

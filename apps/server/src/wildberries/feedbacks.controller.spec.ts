@@ -20,6 +20,7 @@ import {
 } from 'vitest';
 import { ReviewInboxService } from '../review-inbox/review-inbox.service.js';
 import { FeedbacksController } from './feedbacks.controller.js';
+import { ReviewRepliesService } from './review-replies.service.js';
 import type { FeedbacksPage } from './wildberries.schemas.js';
 import { WildberriesService } from './wildberries.service.js';
 
@@ -48,6 +49,7 @@ describe('FeedbacksController', () => {
       controllers: [FeedbacksController],
       providers: [
         ReviewInboxService,
+        ReviewRepliesService,
         {
           provide: ConfigService,
           useValue: new ConfigService({ DATABASE_URL: '', WB_SELLER_ID: '' }),

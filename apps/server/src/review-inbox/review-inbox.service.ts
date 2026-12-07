@@ -12,11 +12,11 @@ import {
   type FeedbackWithSavedDraft,
   type ReviewInboxPage,
 } from '@wildberries-ops/contracts';
-import { and, desc, eq, inArray, ne } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, ne, or } from 'drizzle-orm';
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import type { Env } from '../config/env.validation.js';
-import { reviews, reviewSyncState } from '../db/schema.js';
+import { reviewReplyStates, reviews, reviewSyncState } from '../db/schema.js';
 import { toReviewDraftInputs } from '../feedback-drafts/review-draft-inputs.js';
 import type { FeedbacksQuery } from '../wildberries/feedbacks-query.schema.js';
 
@@ -44,47 +44,71 @@ export class ReviewInboxService implements OnApplicationShutdown {
     this.settings = { sellerId, pool, db: drizzle(pool) };
   }
 
-  async withSavedDrafts(
+  get database():
+    Readonly<{ sellerId: string; db: NodePgDatabase }> | undefined {
+    return this.settings;
+  }
+
+  async withInboxDetails(
     feedbacks: Feedback[],
   ): Promise<FeedbackWithSavedDraft[]> {
     if (!this.settings || feedbacks.length === 0) return feedbacks;
 
     const { db, sellerId } = this.settings;
     try {
-      const rows = await db
-        .select({
-          feedbackId: reviews.feedbackId,
-          inputHash: reviews.inputHash,
-          draftText: reviews.draftText,
-        })
-        .from(reviews)
-        .where(
-          and(
-            eq(reviews.sellerId, sellerId),
-            eq(reviews.draftStatus, 'ready'),
-            inArray(
-              reviews.feedbackId,
-              feedbacks.map(({ id }) => id.trim()),
+      const ids = feedbacks.map(({ id }) => id.trim());
+      const [rows, statuses] = await Promise.all([
+        db
+          .select({
+            feedbackId: reviews.feedbackId,
+            inputHash: reviews.inputHash,
+            draftText: reviews.draftText,
+          })
+          .from(reviews)
+          .where(
+            and(
+              eq(reviews.sellerId, sellerId),
+              eq(reviews.draftStatus, 'ready'),
+              inArray(reviews.feedbackId, ids),
             ),
           ),
-        );
+        db
+          .select({
+            feedbackId: reviewReplyStates.feedbackId,
+            status: reviewReplyStates.status,
+          })
+          .from(reviewReplyStates)
+          .where(
+            and(
+              eq(reviewReplyStates.sellerId, sellerId),
+              inArray(reviewReplyStates.feedbackId, ids),
+            ),
+          ),
+      ]);
 
       const drafts = new Map(rows.map((row) => [row.feedbackId, row]));
+      const replyStatuses = new Map(
+        statuses.map(({ feedbackId, status }) => [feedbackId, status]),
+      );
       return feedbacks.map((feedback) => {
-        const saved = drafts.get(feedback.id.trim());
+        const id = feedback.id.trim();
+        const replyStatus = replyStatuses.get(id);
+        const item = replyStatus ? { ...feedback, replyStatus } : feedback;
+        const saved = drafts.get(id);
         if (
           !saved ||
+          (replyStatus && replyStatus !== 'open') ||
           saved.inputHash !== toReviewDraftInputs(feedback).inputHash
         ) {
-          return feedback;
+          return item;
         }
 
         const text = feedbackAnswerSchema.shape.text.safeParse(saved.draftText);
-        return text.success ? { ...feedback, savedDraft: text.data } : feedback;
+        return text.success ? { ...item, savedDraft: text.data } : item;
       });
     } catch (error) {
       this.logger.warn({
-        operation: 'loadSavedReviewDrafts',
+        operation: 'loadReviewInboxDetails',
         errorType: error instanceof Error ? error.name : 'UnknownError',
       });
       return feedbacks;
@@ -103,12 +127,23 @@ export class ReviewInboxService implements OnApplicationShutdown {
     const { rows, lastSuccessAt } = await db.transaction(
       async (tx) => {
         const rows = await tx
-          .select()
+          .select({ review: reviews, replyStatus: reviewReplyStates.status })
           .from(reviews)
+          .leftJoin(
+            reviewReplyStates,
+            and(
+              eq(reviewReplyStates.sellerId, reviews.sellerId),
+              eq(reviewReplyStates.feedbackId, reviews.feedbackId),
+            ),
+          )
           .where(
             and(
               eq(reviews.sellerId, sellerId),
               ne(reviews.draftStatus, 'skipped'),
+              or(
+                isNull(reviewReplyStates.status),
+                inArray(reviewReplyStates.status, ['open', 'needs_check']),
+              ),
             ),
           )
           .orderBy(desc(reviews.createdAt), desc(reviews.feedbackId))
@@ -124,7 +159,7 @@ export class ReviewInboxService implements OnApplicationShutdown {
     );
 
     return reviewInboxPageSchema.parse({
-      feedbacks: rows.slice(0, take).map((row) => ({
+      feedbacks: rows.slice(0, take).map(({ review: row, replyStatus }) => ({
         id: row.feedbackId,
         text: row.reviewText,
         pros: row.pros,
@@ -142,6 +177,7 @@ export class ReviewInboxService implements OnApplicationShutdown {
                 size: row.productSize,
               },
         reviewVersion: row.inputHash,
+        replyStatus: replyStatus ?? 'open',
         draft:
           row.draftStatus === 'ready'
             ? { status: 'ready', text: row.draftText }

@@ -38,13 +38,23 @@ export const feedbackAnswerSchema = z.strictObject({
 
 export type FeedbackAnswer = z.infer<typeof feedbackAnswerSchema>;
 
+export const reviewReplyStatusSchema = z.enum([
+  "open",
+  "needs_check",
+  "submitted",
+  "answered",
+]);
+export type ReviewReplyStatus = z.infer<typeof reviewReplyStatusSchema>;
+
 const feedbackWithSavedDraftSchema = feedbackSchema.extend({
   savedDraft: feedbackAnswerSchema.shape.text.optional(),
+  replyStatus: reviewReplyStatusSchema.optional(),
 });
 
 // Public response returned by GET /feedbacks.
 export const feedbacksPageWithDraftsSchema = feedbacksPageSchema.extend({
   feedbacks: z.array(feedbackWithSavedDraftSchema),
+  hasNext: z.boolean().optional(),
 });
 
 export type FeedbackWithSavedDraft = z.infer<typeof feedbackWithSavedDraftSchema>;
@@ -54,6 +64,7 @@ export const reviewInboxPageSchema = z.strictObject({
   feedbacks: z.array(
     feedbackSchema.extend({
       reviewVersion: z.string().min(1),
+      replyStatus: reviewReplyStatusSchema.optional(),
       draft: z.discriminatedUnion("status", [
         z.object({
           status: z.literal("ready"),
@@ -89,3 +100,9 @@ export const feedbackAnswerStatusSchema = z.object({
 });
 
 export type FeedbackAnswerStatus = z.infer<typeof feedbackAnswerStatusSchema>;
+
+export const trackedFeedbackAnswerStatusSchema = feedbackAnswerStatusSchema.extend({
+  replyStatus: reviewReplyStatusSchema.optional(),
+});
+
+export type TrackedFeedbackAnswerStatus = z.infer<typeof trackedFeedbackAnswerStatusSchema>;

@@ -36,6 +36,13 @@
       "when": 1796440463734,
       "tag": "0004_review_sync_ranges",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796606279954,
+      "tag": "0005_review_reply_states",
+      "breakpoints": true
     }
   ]
 }
