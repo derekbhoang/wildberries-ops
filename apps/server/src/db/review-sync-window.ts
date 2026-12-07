@@ -98,11 +98,11 @@ async function openReviewSyncWindow(
   };
 }
 
-export async function withReviewSyncWindow<T>(
+export async function withReviewSyncLock<T>(
   pool: Pool,
   sellerId: string,
-  run: (db: NodePgDatabase, window: ReviewSyncWindow) => Promise<T>,
-  intervalMinutes?: number,
+  run: (db: NodePgDatabase) => Promise<T>,
+  { skipLocked }: { skipLocked: boolean },
 ): Promise<T | null> {
   const lockKey = createHash('sha256')
     .update('wildberries-ops:review-sync\0')
@@ -124,17 +124,14 @@ export async function withReviewSyncWindow<T>(
     );
 
     if (!rows[0]?.acquired) {
-      if (intervalMinutes !== undefined) return null;
+      if (skipLocked) return null;
       throw new Error('A review sync is already running for this seller.');
     }
 
     const db = drizzle({ client });
     await checkWildberriesFeedbackCooldown(db, sellerId);
-    const window = await openReviewSyncWindow(db, sellerId, intervalMinutes);
     if (connectionError) throw connectionError;
-    if (!window) return null;
-
-    const result = await run(db, window);
+    const result = await run(db);
     if (connectionError) throw connectionError;
 
     return result;
@@ -142,4 +139,21 @@ export async function withReviewSyncWindow<T>(
     // Destroying the session releases its advisory lock.
     client.release(true);
   }
+}
+
+export function withReviewSyncWindow<T>(
+  pool: Pool,
+  sellerId: string,
+  run: (db: NodePgDatabase, window: ReviewSyncWindow) => Promise<T>,
+  intervalMinutes?: number,
+): Promise<T | null> {
+  return withReviewSyncLock(
+    pool,
+    sellerId,
+    async (db) => {
+      const window = await openReviewSyncWindow(db, sellerId, intervalMinutes);
+      return window ? run(db, window) : null;
+    },
+    { skipLocked: intervalMinutes !== undefined },
+  );
 }

@@ -8,12 +8,19 @@ import {
   type WildberriesService,
 } from '../wildberries/wildberries.service.js';
 import {
+  openReviewRescanWindow,
+  saveReviewRescanProgress,
+} from './review-rescan-window.js';
+import {
   REVIEW_SYNC_INITIAL_TAKE,
+  withReviewSyncLock,
   withReviewSyncWindow,
   type ReviewSyncWindow,
 } from './review-sync-window.js';
 import { reviews, reviewSyncState, type ReviewSyncRange } from './schema.js';
 import { withWildberriesFeedbackCooldown } from './wildberries-feedback-cooldown.js';
+
+type ReviewSource = Pick<WildberriesService, 'listUnansweredFeedbacksInWindow'>;
 
 export class ReviewSyncRangeOverflowError extends Error {
   constructor(readonly range: ReviewSyncRange) {
@@ -149,9 +156,52 @@ function narrowFullRange(range: ReviewSyncRange): ReviewSyncRange[] {
   throw new ReviewSyncRangeOverflowError(range);
 }
 
+async function scanReviewRange(
+  db: NodePgDatabase,
+  wildberries: ReviewSource,
+  sellerId: string,
+  range: ReviewSyncRange,
+  remaining: ReviewSyncRange[],
+  saveProgress: (
+    db: Pick<NodePgDatabase, 'update'>,
+    pendingRanges: ReviewSyncRange[],
+  ) => Promise<void>,
+) {
+  const { feedbacks } = await withWildberriesFeedbackCooldown(
+    db,
+    sellerId,
+    () =>
+      wildberries.listUnansweredFeedbacksInWindow({
+        // Fetch one extra second on the left so either interpretation of
+        // dateFrom includes the boundary. Upserts use the half-open range.
+        dateFrom: Math.max(0, range.dateFrom - 1),
+        dateTo: range.dateTo,
+        take: range.take,
+        skip: 0,
+      }),
+  );
+
+  if (feedbacks.length > range.take) {
+    throw new Error('Wildberries returned more reviews than requested.');
+  }
+
+  if (feedbacks.length === range.take) {
+    const pendingRanges = [...narrowFullRange(range), ...remaining];
+    await saveProgress(db, pendingRanges);
+    return { pendingRanges, reviewsFetched: 0 };
+  }
+
+  const reviewsFetched = await db.transaction(async (tx) => {
+    const saved = await upsertReviewsInRange(tx, sellerId, range, feedbacks);
+    await saveProgress(tx, remaining);
+    return saved;
+  });
+  return { pendingRanges: remaining, reviewsFetched };
+}
+
 export function syncReviewPages(
   pool: Pool,
-  wildberries: Pick<WildberriesService, 'listUnansweredFeedbacksInWindow'>,
+  wildberries: ReviewSource,
   sellerId: string,
   intervalMinutes?: number,
 ) {
@@ -167,47 +217,66 @@ export function syncReviewPages(
       let pagesFetched = 0;
 
       while (pendingRanges[0]) {
-        const range = pendingRanges[0];
-        const remaining = pendingRanges.slice(1);
-        const { feedbacks } = await withWildberriesFeedbackCooldown(
+        const result = await scanReviewRange(
           db,
+          wildberries,
           sellerId,
-          () =>
-            wildberries.listUnansweredFeedbacksInWindow({
-              // Fetch one extra second on the left so either interpretation of
-              // dateFrom includes the boundary. Upserts use the half-open range.
-              dateFrom: Math.max(0, range.dateFrom - 1),
-              dateTo: range.dateTo,
-              take: range.take,
-              skip: 0,
-            }),
+          pendingRanges[0],
+          pendingRanges.slice(1),
+          (tx, remaining) => saveRangeProgress(tx, sellerId, window, remaining),
         );
-
-        if (feedbacks.length > range.take) {
-          throw new Error('Wildberries returned more reviews than requested.');
-        }
-
+        pendingRanges = result.pendingRanges;
+        reviewsFetched += result.reviewsFetched;
         pagesFetched += 1;
-        if (feedbacks.length === range.take) {
-          pendingRanges = [...narrowFullRange(range), ...remaining];
-          await saveRangeProgress(db, sellerId, window, pendingRanges);
-          continue;
-        }
-
-        reviewsFetched += await db.transaction(async (tx) => {
-          const saved = await upsertReviewsInRange(
-            tx,
-            sellerId,
-            range,
-            feedbacks,
-          );
-          await saveRangeProgress(tx, sellerId, window, remaining);
-          return saved;
-        });
-        pendingRanges = remaining;
       }
       return { dateFrom, dateTo, reviewsFetched, pagesFetched };
     },
     intervalMinutes,
+  );
+}
+
+export function rescanReviewPage(
+  pool: Pool,
+  wildberries: ReviewSource,
+  sellerId: string,
+  {
+    lookbackDays,
+    intervalMinutes,
+  }: { lookbackDays: number; intervalMinutes: number },
+) {
+  return withReviewSyncLock(
+    pool,
+    sellerId,
+    async (db) => {
+      const sweep = await openReviewRescanWindow(db, sellerId, lookbackDays);
+      if (!sweep) return null;
+
+      const [range, ...remaining] = sweep.pendingRanges;
+      if (!range)
+        throw new Error('The active review rescan has no pending ranges.');
+
+      const result = await scanReviewRange(
+        db,
+        wildberries,
+        sellerId,
+        range,
+        remaining,
+        (tx, pendingRanges) =>
+          saveReviewRescanProgress(
+            tx,
+            sellerId,
+            sweep,
+            pendingRanges,
+            intervalMinutes,
+          ),
+      );
+      return {
+        dateFrom: range.dateFrom,
+        dateTo: range.dateTo,
+        reviewsFetched: result.reviewsFetched,
+        sweepComplete: result.pendingRanges.length === 0,
+      };
+    },
+    { skipLocked: true },
   );
 }

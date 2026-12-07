@@ -19,6 +19,7 @@ import {
 } from '../src/db/review-draft-lease.js';
 import { reviews, reviewSyncState } from '../src/db/schema.js';
 import {
+  rescanReviewPage,
   ReviewSyncRangeOverflowError,
   syncReviewPages,
   upsertReviewsInRange,
@@ -166,6 +167,274 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
     const next = await openReviewRescanWindow(db, sellerId, 1);
     expect(next).toMatchObject({ dateFrom: nowS - 86_400, dateTo: newDateTo });
     expect(next?.id).not.toBe(sweep.id);
+  });
+
+  it('recovers a review outside the primary overlap and preserves its draft on repeat scans', async () => {
+    const sellerId = randomUUID();
+    const nowS = 1_795_000_000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(nowS * 1_000);
+    onTestFinished(() => clock.mockRestore());
+    const review = {
+      id: 'late-review',
+      createdDate: new Date((nowS - 3_600) * 1_000).toISOString(),
+      productValuation: 5,
+    };
+    const listUnansweredFeedbacksInWindow = vi.fn<
+      WildberriesService['listUnansweredFeedbacksInWindow']
+    >(async ({ dateFrom, dateTo }) => ({
+      countUnanswered: 1,
+      countArchive: 0,
+      feedbacks:
+        dateFrom < nowS - 3_600 && dateTo > nowS - 3_600 ? [review] : [],
+    }));
+    const wildberries = { listUnansweredFeedbacksInWindow };
+    await drizzle(pool)
+      .insert(reviewSyncState)
+      .values({
+        sellerId,
+        scannedThroughS: nowS - 60,
+        lastSuccessAt: new Date(),
+      });
+
+    await expect(
+      syncReviewPages(pool, wildberries, sellerId),
+    ).resolves.toMatchObject({
+      reviewsFetched: 0,
+    });
+    const options = { lookbackDays: 1, intervalMinutes: 360 };
+    await expect(
+      rescanReviewPage(pool, wildberries, sellerId, options),
+    ).resolves.toMatchObject({
+      reviewsFetched: 1,
+      sweepComplete: true,
+    });
+    const selectReviews = () =>
+      pool.query(
+        'select feedback_id, draft_status, draft_text from reviews where seller_id = $1',
+        [sellerId],
+      );
+    expect((await selectReviews()).rows).toEqual([
+      { feedback_id: review.id, draft_status: 'pending', draft_text: null },
+    ]);
+
+    await pool.query(
+      "update reviews set draft_status = 'ready', draft_text = $1 where seller_id = $2",
+      ['Thanks for your review.', sellerId],
+    );
+    await pool.query(
+      'update review_rescan_state set next_run_at = now() where seller_id = $1',
+      [sellerId],
+    );
+    await rescanReviewPage(pool, wildberries, sellerId, options);
+    expect((await selectReviews()).rows).toEqual([
+      {
+        feedback_id: review.id,
+        draft_status: 'ready',
+        draft_text: 'Thanks for your review.',
+      },
+    ]);
+  });
+
+  it('persists split ranges and resumes the same rescan request after a cooldown', async () => {
+    const sellerId = randomUUID();
+    const nowS = 1_795_000_000;
+    const dateFrom = nowS - 86_400;
+    const midpoint = nowS - 43_200;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(nowS * 1_000);
+    onTestFinished(() => clock.mockRestore());
+    await drizzle(pool).insert(reviewSyncState).values({
+      sellerId,
+      scannedThroughS: nowS,
+      lastSuccessAt: new Date(),
+    });
+    const feedbacks = Array.from({ length: 100 }, (_, index) => ({
+      id: `split-${index}`,
+      productValuation: 5,
+      createdDate: new Date(
+        (midpoint + (index < 50 ? -1 : 0)) * 1_000,
+      ).toISOString(),
+    }));
+    const page = (items: Feedback[]) => ({
+      countUnanswered: 100,
+      countArchive: 0,
+      feedbacks: items,
+    });
+    const listUnansweredFeedbacksInWindow = vi
+      .fn<WildberriesService['listUnansweredFeedbacksInWindow']>()
+      .mockResolvedValueOnce(page(feedbacks))
+      .mockRejectedValueOnce(rateLimited(90))
+      .mockResolvedValueOnce(page(feedbacks.slice(0, 51)))
+      .mockResolvedValueOnce(page(feedbacks.slice(49)));
+    const wildberries = { listUnansweredFeedbacksInWindow };
+    const options = { lookbackDays: 1, intervalMinutes: 360 };
+    const loadSweep = async () => {
+      const { rows } = await pool.query<{ active_sweep: unknown }>(
+        'select active_sweep from review_rescan_state where seller_id = $1',
+        [sellerId],
+      );
+      return rows[0]?.active_sweep;
+    };
+
+    await expect(
+      rescanReviewPage(pool, wildberries, sellerId, options),
+    ).resolves.toMatchObject({
+      reviewsFetched: 0,
+      sweepComplete: false,
+    });
+    expect(listUnansweredFeedbacksInWindow).toHaveBeenCalledTimes(1);
+    const split = await loadSweep();
+    expect(split).toMatchObject({
+      pendingRanges: [
+        { dateFrom, dateTo: midpoint, take: 100 },
+        { dateFrom: midpoint, dateTo: nowS, take: 100 },
+      ],
+    });
+    await expect(
+      rescanReviewPage(pool, wildberries, sellerId, options),
+    ).rejects.toBeInstanceOf(WildberriesFeedbackCooldownError);
+    expect(await loadSweep()).toEqual(split);
+    const restarted = new Pool({ connectionString: testDatabaseUrl });
+    try {
+      await expect(
+        rescanReviewPage(restarted, wildberries, sellerId, options),
+      ).rejects.toBeInstanceOf(WildberriesFeedbackCooldownError);
+      expect(listUnansweredFeedbacksInWindow).toHaveBeenCalledTimes(2);
+      await pool.query(
+        'update wildberries_feedback_cooldowns set retry_not_before = now() where seller_id = $1',
+        [sellerId],
+      );
+      await expect(
+        rescanReviewPage(restarted, wildberries, sellerId, options),
+      ).resolves.toMatchObject({
+        reviewsFetched: 50,
+        sweepComplete: false,
+      });
+      expect(listUnansweredFeedbacksInWindow.mock.calls[2]).toEqual(
+        listUnansweredFeedbacksInWindow.mock.calls[1],
+      );
+      await expect(
+        rescanReviewPage(restarted, wildberries, sellerId, options),
+      ).resolves.toMatchObject({
+        reviewsFetched: 50,
+        sweepComplete: true,
+      });
+      expect(listUnansweredFeedbacksInWindow).toHaveBeenCalledTimes(4);
+      expect(listUnansweredFeedbacksInWindow).toHaveBeenLastCalledWith({
+        dateFrom: midpoint - 1,
+        dateTo: nowS,
+        take: 100,
+        skip: 0,
+      });
+      expect(await loadSweep()).toBeNull();
+    } finally {
+      await restarted.end();
+    }
+  });
+
+  it('defers a rescan while primary sync holds the seller lock', async () => {
+    const sellerId = randomUUID();
+    const nowS = Math.floor(Date.now() / 1_000);
+    await drizzle(pool)
+      .insert(reviewSyncState)
+      .values({
+        sellerId,
+        scannedThroughS: nowS - 60,
+        lastSuccessAt: new Date(),
+      });
+    const list = vi.fn<WildberriesService['listUnansweredFeedbacksInWindow']>();
+    const rescanSource = { listUnansweredFeedbacksInWindow: list };
+    const options = { lookbackDays: 1, intervalMinutes: 360 };
+    await syncReviewPages(
+      pool,
+      {
+        listUnansweredFeedbacksInWindow: async () => {
+          await expect(
+            rescanReviewPage(pool, rescanSource, sellerId, options),
+          ).resolves.toBeNull();
+          return { countUnanswered: 0, countArchive: 0, feedbacks: [] };
+        },
+      },
+      sellerId,
+    );
+    expect(list).not.toHaveBeenCalled();
+    const { rows } = await pool.query(
+      'select seller_id from review_rescan_state where seller_id = $1',
+      [sellerId],
+    );
+    expect(rows).toEqual([]);
+  });
+
+  it('waits for an existing seller cooldown before opening a rescan', async () => {
+    const sellerId = randomUUID();
+    await drizzle(pool)
+      .insert(reviewSyncState)
+      .values({
+        sellerId,
+        scannedThroughS: Math.floor(Date.now() / 1_000),
+        lastSuccessAt: new Date(),
+      });
+    await pool.query(
+      "insert into wildberries_feedback_cooldowns (seller_id, retry_not_before, fallback_seconds) values ($1, now() + interval '1 minute', 0)",
+      [sellerId],
+    );
+    const list = vi.fn<WildberriesService['listUnansweredFeedbacksInWindow']>();
+    await expect(
+      rescanReviewPage(
+        pool,
+        { listUnansweredFeedbacksInWindow: list },
+        sellerId,
+        {
+          lookbackDays: 1,
+          intervalMinutes: 360,
+        },
+      ),
+    ).rejects.toBeInstanceOf(WildberriesFeedbackCooldownError);
+    expect(list).not.toHaveBeenCalled();
+    const { rows } = await pool.query(
+      'select seller_id from review_rescan_state where seller_id = $1',
+      [sellerId],
+    );
+    expect(rows).toEqual([]);
+  });
+
+  it('rolls back review writes when the rescan checkpoint no longer matches', async () => {
+    const sellerId = randomUUID();
+    const nowS = Math.floor(Date.now() / 1_000);
+    await drizzle(pool).insert(reviewSyncState).values({
+      sellerId,
+      scannedThroughS: nowS,
+      lastSuccessAt: new Date(),
+    });
+    const listUnansweredFeedbacksInWindow = vi.fn<
+      WildberriesService['listUnansweredFeedbacksInWindow']
+    >(async () => {
+      await pool.query(
+        'update review_rescan_state set active_sweep = null where seller_id = $1',
+        [sellerId],
+      );
+      return {
+        countUnanswered: 1,
+        countArchive: 0,
+        feedbacks: [
+          {
+            id: 'late-review',
+            createdDate: new Date((nowS - 3_600) * 1_000).toISOString(),
+            productValuation: 5,
+          },
+        ],
+      };
+    });
+    await expect(
+      rescanReviewPage(pool, { listUnansweredFeedbacksInWindow }, sellerId, {
+        lookbackDays: 1,
+        intervalMinutes: 360,
+      }),
+    ).rejects.toThrow('The review rescan checkpoint changed.');
+    const { rows } = await pool.query(
+      'select feedback_id from reviews where seller_id = $1',
+      [sellerId],
+    );
+    expect(rows).toEqual([]);
   });
 
   it('only attaches drafts matching the configured seller and current review inputs', async () => {
