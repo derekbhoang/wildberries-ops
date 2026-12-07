@@ -174,7 +174,7 @@ function ReviewsFailure({
 
 export async function ReviewResults({ page }: { page: number }) {
   const result = await getFeedbacks({
-    take: PAGE_SIZE + 1,
+    take: PAGE_SIZE,
     skip: (page - 1) * PAGE_SIZE,
   });
   if (!result.ok) return <ReviewsFailure failure={result} page={page} />;
@@ -190,7 +190,7 @@ export async function ReviewResults({ page }: { page: number }) {
   return (
     <section aria-label="Review results" className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-muted-foreground">
-        {result.data.hasNext === undefined && (
+        {result.source === "live" && result.data.hasNext === undefined && (
           <p>
             <span className="font-medium text-foreground">
               {result.data.countUnanswered.toLocaleString("en-AU")}
@@ -215,14 +215,18 @@ export async function ReviewResults({ page }: { page: number }) {
           className="space-y-2 rounded-xl border border-dashed p-8 text-center"
         >
           <h2 className="font-semibold">
-            {page === 1
-              ? "No unanswered reviews in the last 3 days"
-              : "No reviews on this page"}
+            {page > 1
+              ? "No reviews on this page"
+              : result.source === "stored"
+                ? "No unanswered reviews"
+                : "No unanswered reviews in the last 3 days"}
           </h2>
           <p className="text-sm text-muted-foreground">
-            {page === 1
-              ? "New reviews will appear here when they arrive."
-              : "Reviews may have changed since your last visit."}
+            {page > 1
+              ? "Reviews may have changed since your last visit."
+              : result.source === "stored"
+                ? "Reviews appear here after they sync."
+                : "New reviews will appear here when they arrive."}
           </p>
           {page > 1 && (
             <Link className={linkClassName} href="/" prefetch={false}>

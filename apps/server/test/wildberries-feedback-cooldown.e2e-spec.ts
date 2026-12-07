@@ -30,6 +30,7 @@ import {
 } from '../src/db/wildberries-feedback-cooldown.js';
 import type { FeedbackDraftsService } from '../src/feedback-drafts/feedback-drafts.service.js';
 import { ReviewDraftWorker } from '../src/feedback-drafts/review-draft-worker.js';
+import { ReviewInboxController } from '../src/review-inbox/review-inbox.controller.js';
 import { ReviewInboxService } from '../src/review-inbox/review-inbox.service.js';
 import { ReviewSyncScheduler } from '../src/review-sync.scheduler.js';
 import { FeedbacksController } from '../src/wildberries/feedbacks.controller.js';
@@ -169,14 +170,16 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
     expect(next?.id).not.toBe(sweep.id);
   });
 
-  it('recovers a review outside the primary overlap and preserves its draft on repeat scans', async () => {
+  it('shows a review recovered beyond the live window and preserves its draft across sweeps', async () => {
     const sellerId = randomUUID();
     const nowS = 1_795_000_000;
+    const dayS = 86_400;
+    const createdS = nowS - 4 * dayS + 3_600;
     const clock = vi.spyOn(Date, 'now').mockReturnValue(nowS * 1_000);
     onTestFinished(() => clock.mockRestore());
     const review = {
       id: 'late-review',
-      createdDate: new Date((nowS - 3_600) * 1_000).toISOString(),
+      createdDate: new Date(createdS * 1_000).toISOString(),
       productValuation: 5,
     };
     const listUnansweredFeedbacksInWindow = vi.fn<
@@ -184,55 +187,84 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
     >(async ({ dateFrom, dateTo }) => ({
       countUnanswered: 1,
       countArchive: 0,
-      feedbacks:
-        dateFrom < nowS - 3_600 && dateTo > nowS - 3_600 ? [review] : [],
+      feedbacks: dateFrom < createdS && dateTo > createdS ? [review] : [],
     }));
     const wildberries = { listUnansweredFeedbacksInWindow };
-    await drizzle(pool)
-      .insert(reviewSyncState)
-      .values({
-        sellerId,
-        scannedThroughS: nowS - 60,
-        lastSuccessAt: new Date(),
-      });
+    const db = drizzle(pool);
+    await db.insert(reviewSyncState).values({
+      sellerId,
+      scannedThroughS: nowS - 60,
+      lastSuccessAt: new Date(),
+    });
+    const fixture = await Test.createTestingModule({
+      controllers: [ReviewInboxController],
+      providers: [
+        ReviewInboxService,
+        {
+          provide: ConfigService,
+          useValue: new ConfigService<Env, true>({
+            DATABASE_URL: testDatabaseUrl,
+            WB_SELLER_ID: sellerId,
+          }),
+        },
+      ],
+    }).compile();
+    const app = fixture.createNestApplication();
+    onTestFinished(() => app.close());
+    await app.init();
+    const inbox = request(app.getHttpServer());
 
     await expect(
       syncReviewPages(pool, wildberries, sellerId),
-    ).resolves.toMatchObject({
-      reviewsFetched: 0,
-    });
-    const options = { lookbackDays: 1, intervalMinutes: 360 };
+    ).resolves.toMatchObject({ reviewsFetched: 0 });
+    const beforeRescan = await inbox.get('/feedbacks/inbox').expect(200);
+    expect(beforeRescan.body.feedbacks).toEqual([]);
+
+    const options = { lookbackDays: 4, intervalMinutes: 360 };
     await expect(
       rescanReviewPage(pool, wildberries, sellerId, options),
-    ).resolves.toMatchObject({
-      reviewsFetched: 1,
-      sweepComplete: true,
+    ).resolves.toMatchObject({ reviewsFetched: 1 });
+    const afterRescan = await inbox.get('/feedbacks/inbox').expect(200);
+    expect(afterRescan.body).toMatchObject({
+      hasNext: false,
+      feedbacks: [{ ...review, draft: { status: 'pending' } }],
     });
-    const selectReviews = () =>
-      pool.query(
-        'select feedback_id, draft_status, draft_text from reviews where seller_id = $1',
-        [sellerId],
-      );
-    expect((await selectReviews()).rows).toEqual([
-      { feedback_id: review.id, draft_status: 'pending', draft_text: null },
-    ]);
 
-    await pool.query(
-      "update reviews set draft_status = 'ready', draft_text = $1 where seller_id = $2",
-      ['Thanks for your review.', sellerId],
-    );
+    const claim = await claimReviewDraft(db, sellerId);
+    if (claim?.feedbackId !== review.id)
+      throw new Error('Expected the recovered review to be claimed.');
+    const draftText = 'Thanks for your review.';
+    await expect(
+      finishReviewDraft(db, claim, {
+        status: 'ready',
+        feedbackId: review.id,
+        inputHash: claim.inputHash,
+        text: draftText,
+      }),
+    ).resolves.toBe(true);
+
+    for (let day = 1; day < options.lookbackDays; day++) {
+      await rescanReviewPage(pool, wildberries, sellerId, options);
+    }
     await pool.query(
       'update review_rescan_state set next_run_at = now() where seller_id = $1',
       [sellerId],
     );
-    await rescanReviewPage(pool, wildberries, sellerId, options);
-    expect((await selectReviews()).rows).toEqual([
-      {
-        feedback_id: review.id,
-        draft_status: 'ready',
-        draft_text: 'Thanks for your review.',
-      },
-    ]);
+    await expect(
+      rescanReviewPage(pool, wildberries, sellerId, options),
+    ).resolves.toMatchObject({ reviewsFetched: 1 });
+    const afterRepeat = await inbox.get('/feedbacks/inbox').expect(200);
+    expect(afterRepeat.body).toMatchObject({
+      hasNext: false,
+      feedbacks: [
+        {
+          ...review,
+          reviewVersion: claim.inputHash,
+          replyStatus: 'open',
+          draft: { status: 'ready', text: draftText },
+        },
+      ],
+    });
   });
 
   it('persists split ranges and resumes the same rescan request after a cooldown', async () => {

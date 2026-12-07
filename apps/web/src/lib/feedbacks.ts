@@ -7,10 +7,12 @@ import {
   feedbackDraftSchema,
   feedbackIdSchema,
   feedbacksPageWithDraftsSchema,
+  reviewInboxPageSchema,
   type FeedbackAnswerResult,
-  type TrackedFeedbackAnswerStatus,
   type FeedbackDraft,
   type FeedbacksPageWithDrafts,
+  type FeedbackWithSavedDraft,
+  type TrackedFeedbackAnswerStatus,
 } from "@wildberries-ops/contracts";
 
 export type GetFeedbacksOptions = {
@@ -18,8 +20,7 @@ export type GetFeedbacksOptions = {
   skip?: number;
 };
 
-export type FeedbacksResult =
-  | { ok: true; data: FeedbacksPageWithDrafts }
+type FeedbacksFailure =
   | {
       ok: false;
       reason: "rate-limited";
@@ -29,6 +30,20 @@ export type FeedbacksResult =
       ok: false;
       reason: "access-denied" | "timeout" | "unavailable" | "invalid-response";
     };
+
+export type FeedbacksResult =
+  | {
+      ok: true;
+      source: "stored";
+      data: { feedbacks: FeedbackWithSavedDraft[]; hasNext: boolean };
+    }
+  | { ok: true; source: "live"; data: FeedbacksPageWithDrafts }
+  | FeedbacksFailure;
+
+type FeedbackPageResponse =
+  | { ok: true; body: unknown }
+  | { ok: false; reason: "inbox-not-configured" }
+  | FeedbacksFailure;
 
 function hasCode(body: unknown, code: string): boolean {
   return (
@@ -74,7 +89,7 @@ export async function getFeedbacks({
     throw new Error("API_URL is required");
   }
 
-  const url = new URL("/feedbacks", apiUrl);
+  const url = new URL("/feedbacks/inbox", apiUrl);
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new Error("API_URL must use HTTP or HTTPS");
   }
@@ -82,6 +97,52 @@ export async function getFeedbacks({
   url.searchParams.set("skip", String(skip));
 
   const signal = AbortSignal.timeout(15_000);
+  const inbox = await fetchFeedbackPage(url, signal);
+  if (inbox.ok) {
+    const parsed = reviewInboxPageSchema.safeParse(inbox.body);
+    if (!parsed.success) return { ok: false, reason: "invalid-response" };
+    const { feedbacks, hasNext, lastSuccessAt } = parsed.data;
+    if (lastSuccessAt !== null) {
+      return {
+        ok: true,
+        source: "stored",
+        data: {
+          hasNext,
+          feedbacks: feedbacks.map(({ draft, ...feedback }) =>
+            draft.status === "ready" &&
+            (feedback.replyStatus === undefined ||
+              feedback.replyStatus === "open")
+              ? { ...feedback, savedDraft: draft.text }
+              : feedback,
+          ),
+        },
+      };
+    }
+  } else if (inbox.reason !== "inbox-not-configured") {
+    return inbox;
+  }
+
+  const liveUrl = new URL(url);
+  liveUrl.pathname = "/feedbacks";
+  // The live API can omit hasNext, so request one extra row for pagination.
+  liveUrl.searchParams.set("take", String(Math.min(take + 1, 100)));
+  const live = await fetchFeedbackPage(liveUrl, signal);
+  if (!live.ok) {
+    return live.reason === "inbox-not-configured"
+      ? { ok: false, reason: "unavailable" }
+      : live;
+  }
+
+  const parsed = feedbacksPageWithDraftsSchema.safeParse(live.body);
+  return parsed.success
+    ? { ok: true, source: "live", data: parsed.data }
+    : { ok: false, reason: "invalid-response" };
+}
+
+async function fetchFeedbackPage(
+  url: URL,
+  signal: AbortSignal,
+): Promise<FeedbackPageResponse> {
   let response: Response;
   try {
     response = await fetch(url, {
@@ -110,6 +171,9 @@ export async function getFeedbacks({
   }
 
   if (!response.ok) {
+    if (response.status === 503 && hasCode(body, "REVIEW_INBOX_NOT_CONFIGURED")) {
+      return { ok: false, reason: "inbox-not-configured" };
+    }
     if (response.status === 502 && hasCode(body, "WB_ACCESS_DENIED")) {
       return { ok: false, reason: "access-denied" };
     }
@@ -126,10 +190,7 @@ export async function getFeedbacks({
     };
   }
 
-  const parsed = feedbacksPageWithDraftsSchema.safeParse(body);
-  return parsed.success
-    ? { ok: true, data: parsed.data }
-    : { ok: false, reason: "invalid-response" };
+  return { ok: true, body };
 }
 
 export type AnswerFeedbackResult =

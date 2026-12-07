@@ -17,6 +17,7 @@ vi.mock("next/navigation", () => ({
 }));
 
 const feedbackId = "review-1";
+const reviewVersion = "a".repeat(64);
 const draftText = "Thank you for your feedback.";
 const editedText = "Thank you for sharing your feedback about the coffee.";
 const manualText = "Thank you for leaving us a review.";
@@ -29,9 +30,21 @@ const feedback = {
   productDetails: { nmId: 123456, productName: "Coffee" },
 };
 
-async function renderInbox() {
+const storedReview = {
+  ...feedback,
+  reviewVersion,
+  replyStatus: "open",
+  draft: { status: "pending" },
+};
+const storedPage = {
+  feedbacks: [storedReview],
+  hasNext: false,
+  lastSuccessAt: "2026-11-25T00:00:00.000Z",
+};
+
+async function renderInbox(page = 1) {
   // Resolve the async Server Component before rendering its interactive children.
-  const results = await ReviewResults({ page: 1 });
+  const results = await ReviewResults({ page });
   return render(<ReplyNotifications>{results}</ReplyNotifications>);
 }
 
@@ -49,13 +62,7 @@ describe("Review inbox", () => {
     fetchMock.mockReset();
     vi.stubGlobal("fetch", fetchMock);
     vi.stubEnv("API_URL", "http://api.test");
-    fetchMock.mockResolvedValueOnce(
-      Response.json({
-        countUnanswered: 1,
-        countArchive: 0,
-        feedbacks: [feedback],
-      }),
-    );
+    fetchMock.mockResolvedValueOnce(Response.json(storedPage));
   });
 
   afterEach(() => {
@@ -64,8 +71,11 @@ describe("Review inbox", () => {
     vi.unstubAllGlobals();
   });
 
-  it("displays review metadata when present and handles unfamiliar statuses", async () => {
+  it("uses the live page during setup and displays its review metadata", async () => {
     fetchMock.mockReset();
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ code: "REVIEW_INBOX_NOT_CONFIGURED" }, { status: 503 }),
+    );
     fetchMock.mockResolvedValueOnce(
       Response.json({
         countUnanswered: 3,
@@ -86,6 +96,11 @@ describe("Review inbox", () => {
 
     const count = screen.getByText("unanswered reviews in the last 3 days");
     expect(count.textContent).toBe("3 unanswered reviews in the last 3 days");
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      new URL("http://api.test/feedbacks?take=51&skip=0"),
+      expect.objectContaining({ cache: "no-store" }),
+    );
 
     const cards = screen.getAllByRole("article");
     expect(cards).toHaveLength(3);
@@ -101,6 +116,81 @@ describe("Review inbox", () => {
     expect(within(missing).getByText("WB 123456")).toBeTruthy();
     expect(within(missing).queryByText(/order status/i)).toBeNull();
     expect(missing.querySelector("footer")?.textContent).toBe("18 Nov 2026");
+  });
+
+  it("shows recovered reviews on stored inbox pages with the saved draft", async () => {
+    fetchMock.mockReset();
+    const recoveredReview = {
+      ...storedReview,
+      id: "recovered-review",
+      text: "The older review showed up late.",
+      draft: { status: "ready", text: draftText },
+    };
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ ...storedPage, hasNext: true }),
+    );
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ ...storedPage, feedbacks: [recoveredReview] }),
+    );
+
+    const view = await renderInbox();
+    expect(screen.getByRole("link", { name: "Next" }).getAttribute("href"))
+      .toBe("/?page=2");
+    view.rerender(
+      <ReplyNotifications>{await ReviewResults({ page: 2 })}</ReplyNotifications>,
+    );
+
+    expect(screen.getByText(recoveredReview.text)).toBeTruthy();
+    const preview = screen.getByRole<HTMLTextAreaElement>("textbox", {
+      name: "Draft preview",
+    });
+    const reply = screen.getByRole<HTMLTextAreaElement>("textbox", {
+      name: "Reply",
+    });
+    expect(preview.value).toBe(draftText);
+    expect(reply.value).toBe("");
+    expect(screen.queryByText(/last 3 days/i)).toBeNull();
+    expect(screen.queryByRole("link", { name: "Next" })).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      new URL("http://api.test/feedbacks/inbox?take=50&skip=50"),
+      expect.objectContaining({ cache: "no-store" }),
+    );
+  });
+
+  it("uses live reviews before the first successful sync", async () => {
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ feedbacks: [], hasNext: false, lastSuccessAt: null }),
+    );
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ feedbacks: [feedback], countUnanswered: 1, countArchive: 0 }),
+    );
+
+    await renderInbox();
+    expect(screen.getByText(feedback.text)).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps an empty synced inbox on the stored source", async () => {
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ ...storedPage, feedbacks: [] }),
+    );
+
+    await renderInbox();
+    expect(screen.getByRole("heading", { name: "No unanswered reviews" })).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports an unavailable stored inbox without issuing a live request", async () => {
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+
+    await renderInbox();
+    expect(screen.getByRole("alert").textContent).toMatch(/temporarily unavailable/i);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("generates and uses an edited draft before explicitly sending it", async () => {
@@ -140,7 +230,7 @@ describe("Review inbox", () => {
       new URL(`http://api.test/feedbacks/${feedbackId}/answer`),
       expect.objectContaining({
         method: "POST",
-        body: JSON.stringify({ text: editedText }),
+        body: JSON.stringify({ text: editedText, reviewVersion }),
       }),
     );
     expect(refresh).toHaveBeenCalledTimes(1);
@@ -151,9 +241,8 @@ describe("Review inbox", () => {
     const newVersion = "b".repeat(64);
     fetchMock.mockReset();
     fetchMock.mockResolvedValueOnce(Response.json({
-      countUnanswered: 1,
-      countArchive: 0,
-      feedbacks: [{ ...feedback, reviewVersion: oldVersion }],
+      ...storedPage,
+      feedbacks: [{ ...storedReview, reviewVersion: oldVersion }],
     }));
     fetchMock.mockResolvedValueOnce(Response.json({ code: "WB_REVIEW_CHANGED" }, { status: 409 }));
     const view = await renderInbox();
@@ -169,9 +258,8 @@ describe("Review inbox", () => {
       expect.objectContaining({ body: JSON.stringify({ text: manualText, reviewVersion: oldVersion }) }));
 
     fetchMock.mockResolvedValueOnce(Response.json({
-      countUnanswered: 1,
-      countArchive: 0,
-      feedbacks: [{ ...feedback, text: "The coffee arrived damaged.", reviewVersion: newVersion }],
+      ...storedPage,
+      feedbacks: [{ ...storedReview, text: "The coffee arrived damaged.", reviewVersion: newVersion }],
     }));
     view.rerender(<ReplyNotifications>{await ReviewResults({ page: 1 })}</ReplyNotifications>);
     expect(screen.getByText("The coffee arrived damaged.")).toBeTruthy();
@@ -191,9 +279,8 @@ describe("Review inbox", () => {
     const queueReview = (savedDraft: string) => {
       fetchMock.mockResolvedValueOnce(
         Response.json({
-          countUnanswered: 1,
-          countArchive: 0,
-          feedbacks: [{ ...feedback, savedDraft }],
+          ...storedPage,
+          feedbacks: [{ ...storedReview, draft: { status: "ready", text: savedDraft } }],
         }),
       );
     };
@@ -230,11 +317,10 @@ describe("Review inbox", () => {
     fetchMock.mockReset();
     fetchMock.mockResolvedValueOnce(
       Response.json({
-        countUnanswered: 2,
-        countArchive: 0,
+        ...storedPage,
         feedbacks: [
-          { ...feedback, replyStatus: "needs_check" },
-          { ...feedback, id: "submitted-review", replyStatus: "submitted" },
+          { ...storedReview, replyStatus: "needs_check" },
+          { ...storedReview, id: "submitted-review", replyStatus: "submitted" },
         ],
       }),
     );
