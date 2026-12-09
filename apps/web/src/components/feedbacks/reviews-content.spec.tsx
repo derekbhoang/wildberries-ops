@@ -313,6 +313,20 @@ describe("Review inbox", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
+  it("shows the queued reply without a second send action", async () => {
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValueOnce(
+      Response.json({
+        ...storedPage,
+        feedbacks: [{ ...storedReview, replyStatus: "queued" }],
+      }),
+    );
+
+    await renderInbox();
+    expect(screen.getByText("Reply queued for delivery.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Send reply" })).toBeNull();
+  });
+
   it("requires a status check for an uncertain submission after reopening the inbox", async () => {
     fetchMock.mockReset();
     fetchMock.mockResolvedValueOnce(

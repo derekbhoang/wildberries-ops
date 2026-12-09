@@ -1,5 +1,7 @@
+import { sql } from 'drizzle-orm';
 import {
   bigint,
+  foreignKey,
   index,
   integer,
   jsonb,
@@ -9,6 +11,7 @@ import {
   smallint,
   text,
   timestamp,
+  uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core';
 
@@ -80,6 +83,32 @@ export const reviewReplyStates = pgTable(
       table.sellerId,
       table.lastCheckedAt,
     ),
+  ],
+);
+
+export const reviewReplyDeliveries = pgTable(
+  'review_reply_deliveries',
+  {
+    sellerId: text('seller_id').notNull(),
+    feedbackId: text('feedback_id').notNull(),
+    approvalId: uuid('approval_id').notNull(),
+    approvedText: text('approved_text').notNull(),
+    reviewVersion: text('review_version').notNull(),
+    approvedAt: timestamp('approved_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    completedAt: timestamp('completed_at', { withTimezone: true }),
+  },
+  (table) => [
+    primaryKey({ columns: [table.sellerId, table.approvalId] }),
+    foreignKey({
+      name: 'review_reply_deliveries_review_fk',
+      columns: [table.sellerId, table.feedbackId],
+      foreignColumns: [reviews.sellerId, reviews.feedbackId],
+    }),
+    uniqueIndex('review_reply_deliveries_active_idx')
+      .on(table.sellerId, table.feedbackId)
+      .where(sql`${table.completedAt} is null`),
   ],
 );
 

@@ -631,6 +631,7 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
       DATABASE_URL: testDatabaseUrl,
       WB_SELLER_ID: sellerId,
       REVIEW_SYNC_INTERVAL_MINUTES: 15,
+      REVIEW_REPLY_APPROVALS_ENABLED: true,
     });
     const moduleFixture = await Test.createTestingModule({
       controllers: [FeedbacksController],
@@ -719,6 +720,17 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
           .post(`/feedbacks/${review.id}/answer`)
           .send({ text: 'Duplicate concurrent reply.' })
           .expect(409);
+        await request(app.getHttpServer())
+          .post(`/feedbacks/${review.id}/answer/approve`)
+          .send({
+            approvalId: randomUUID(),
+            text: 'Thank you.',
+            reviewVersion: version,
+          })
+          .expect(409)
+          .expect(({ body }) =>
+            expect(body.code).toBe('WB_REPLY_CHECK_REQUIRED'),
+          );
         expect(answerFeedback).toHaveBeenCalledTimes(1);
         await expect(
           finishReviewDraft(db, claim!, {
@@ -809,6 +821,152 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
     } finally {
       await app.close();
     }
+  });
+
+  it('persists seller-scoped approvals and prevents duplicate or concurrent sends', async () => {
+    const sellerId = randomUUID();
+    const db = drizzle(pool);
+    const reviewVersion = 'a'.repeat(64);
+    const approvalId = randomUUID();
+    const text = 'Thank you for sharing your experience.';
+    const review = {
+      sellerId,
+      rating: 5,
+      createdAt: new Date(),
+      inputHash: reviewVersion,
+    };
+    await db.insert(reviews).values([
+      { ...review, feedbackId: 'approvable-review' },
+      { ...review, feedbackId: 'manual-review' },
+      { ...review, feedbackId: 'foreign-review', sellerId: randomUUID() },
+    ]);
+    const getFeedbackForDraft = vi.fn();
+    const answerFeedback = vi.fn();
+    const fixture = await Test.createTestingModule({
+      controllers: [FeedbacksController, ReviewInboxController],
+      providers: [
+        ReviewInboxService,
+        ReviewRepliesService,
+        {
+          provide: ConfigService,
+          useValue: new ConfigService<Env, true>({
+            DATABASE_URL: testDatabaseUrl,
+            WB_SELLER_ID: sellerId,
+            REVIEW_REPLY_APPROVALS_ENABLED: true,
+          }),
+        },
+        {
+          provide: WildberriesService,
+          useValue: {
+            getFeedbackForDraft,
+            answerFeedback,
+            listUnansweredFeedbacks: () =>
+              Promise.resolve({
+                countUnanswered: 1,
+                countArchive: 0,
+                feedbacks: [
+                  {
+                    id: 'approvable-review',
+                    productValuation: review.rating,
+                    createdDate: review.createdAt.toISOString(),
+                  },
+                ],
+              }),
+          },
+        },
+      ],
+    }).compile();
+    const app = fixture.createNestApplication();
+    onTestFinished(() => app.close());
+    await app.init();
+    const api = request(app.getHttpServer());
+    const approvedBody = { approvalId, reviewVersion, text };
+    const approve = (feedbackId: string) =>
+      api.post(`/feedbacks/${feedbackId}/answer/approve`);
+
+    await approve('foreign-review').send(approvedBody).expect(404);
+    await approve('approvable-review').send({ approvalId, text }).expect(400);
+    const stale = await approve('approvable-review')
+      .send({ ...approvedBody, reviewVersion: 'b'.repeat(64) })
+      .expect(409);
+    expect(stale.body.code).toBe('WB_REVIEW_CHANGED');
+
+    await Promise.all([
+      approve('approvable-review')
+        .send(approvedBody)
+        .expect(202, { deliveryId: approvalId }),
+      approve('approvable-review')
+        .send(approvedBody)
+        .expect(202, { deliveryId: approvalId }),
+    ]);
+    const changed = await approve('approvable-review')
+      .send({ ...approvedBody, text: 'Another reply.' })
+      .expect(409);
+    expect(changed.body.code).toBe('WB_REPLY_APPROVAL_CONFLICT');
+    const duplicate = await approve('approvable-review')
+      .send({ ...approvedBody, approvalId: randomUUID() })
+      .expect(409);
+    expect(duplicate.body.code).toBe('WB_REPLY_ALREADY_QUEUED');
+    const manual = await api
+      .post('/feedbacks/approvable-review/answer')
+      .send({ text, reviewVersion })
+      .expect(409);
+    expect(manual.body.code).toBe('WB_REPLY_ALREADY_QUEUED');
+
+    const reused = await approve('manual-review')
+      .send(approvedBody)
+      .expect(409);
+    expect(reused.body.code).toBe('WB_REPLY_APPROVAL_CONFLICT');
+    for (const path of ['/feedbacks/inbox', '/feedbacks']) {
+      const { body } = await api.get(path).expect(200);
+      expect(body.feedbacks).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: 'approvable-review',
+            replyStatus: 'queued',
+          }),
+        ]),
+      );
+    }
+
+    await pool.query(
+      'update reviews set input_hash = $1 where seller_id = $2 and feedback_id = $3',
+      ['b'.repeat(64), sellerId, 'approvable-review'],
+    );
+    await approve('approvable-review')
+      .send(approvedBody)
+      .expect(202, { deliveryId: approvalId });
+
+    const { rows } = await pool.query(
+      'select * from review_reply_deliveries where seller_id = $1',
+      [sellerId],
+    );
+    expect(rows).toEqual([
+      {
+        seller_id: sellerId,
+        feedback_id: 'approvable-review',
+        approval_id: approvalId,
+        approved_text: text,
+        review_version: reviewVersion,
+        approved_at: expect.any(Date),
+        completed_at: null,
+      },
+    ]);
+    await pool.query(
+      'update review_reply_deliveries set completed_at = now() where seller_id = $1 and approval_id = $2',
+      [sellerId, approvalId],
+    );
+    const inbox = await api.get('/feedbacks/inbox').expect(200);
+    expect(inbox.body.feedbacks).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'approvable-review',
+          replyStatus: 'open',
+        }),
+      ]),
+    );
+    expect(getFeedbackForDraft).not.toHaveBeenCalled();
+    expect(answerFeedback).not.toHaveBeenCalled();
   });
 
   it('backfills legacy skipped reviews as answered for their seller', async () => {

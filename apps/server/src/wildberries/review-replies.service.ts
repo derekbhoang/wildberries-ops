@@ -3,13 +3,21 @@ import {
   ConflictException,
   HttpException,
   Injectable,
+  NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import type {
   FeedbackAnswerSubmission,
   FeedbacksPageWithDrafts,
+  FeedbackReplyApproval,
+  FeedbackReplyApprovalResult,
+  ReviewReplyStatus,
 } from '@wildberries-ops/contracts';
+import type { Env } from '../config/env.validation.js';
 import {
   checkReviewReply,
+  queueReviewReply,
   reconcileReviewReplies,
   reserveReviewReply,
   settleReviewReply,
@@ -35,11 +43,31 @@ function errorCode(error: unknown) {
     : undefined;
 }
 
+function blockedReply(status: ReviewReplyStatus) {
+  if (status === 'queued') {
+    return new ConflictException({
+      code: 'WB_REPLY_ALREADY_QUEUED',
+      message: 'An approved reply is already queued for this review.',
+    });
+  }
+  if (status === 'needs_check') {
+    return new ConflictException({
+      code: 'WB_REPLY_CHECK_REQUIRED',
+      message: 'Check the status of the previous reply before sending again.',
+    });
+  }
+  return new ConflictException({
+    code: 'WB_REPLY_ALREADY_RECORDED',
+    message: 'A reply is already recorded for this review.',
+  });
+}
+
 @Injectable()
 export class ReviewRepliesService {
   constructor(
     private readonly inbox: ReviewInboxService,
     private readonly wildberries: WildberriesService,
+    private readonly config: ConfigService<Env, true>,
   ) {}
 
   async list({ take, skip }: FeedbacksQuery): Promise<FeedbacksPageWithDrafts> {
@@ -86,6 +114,51 @@ export class ReviewRepliesService {
     return { ...page, feedbacks, hasNext: false };
   }
 
+  async approve(
+    feedbackId: string,
+    approval: FeedbackReplyApproval,
+  ): Promise<FeedbackReplyApprovalResult> {
+    const database = this.inbox.database;
+    if (
+      !this.config.get('REVIEW_REPLY_APPROVALS_ENABLED', { infer: true }) ||
+      !database
+    ) {
+      throw new ServiceUnavailableException({
+        code: 'REVIEW_REPLY_APPROVALS_UNAVAILABLE',
+        message: 'Reply approvals are unavailable for this seller.',
+      });
+    }
+
+    const { db, sellerId } = database;
+    const result = await queueReviewReply(
+      db,
+      { sellerId, feedbackId },
+      approval,
+    );
+    switch (result.outcome) {
+      case 'accepted':
+        return { deliveryId: result.deliveryId };
+      case 'approval_conflict':
+        throw new ConflictException({
+          code: 'WB_REPLY_APPROVAL_CONFLICT',
+          message: 'This approval ID was used for a different reply.',
+        });
+      case 'missing_review':
+        throw new NotFoundException({
+          code: 'WB_REVIEW_NOT_IN_INBOX',
+          message: 'This review is unavailable in the seller inbox.',
+        });
+      case 'review_changed':
+        throw new ConflictException({
+          code: 'WB_REVIEW_CHANGED',
+          message:
+            'The review changed. Read it again before approving a reply.',
+        });
+      case 'blocked':
+        throw blockedReply(result.status);
+    }
+  }
+
   async send(
     feedbackId: string,
     { text, reviewVersion }: FeedbackAnswerSubmission,
@@ -99,17 +172,7 @@ export class ReviewRepliesService {
     const { db, sellerId } = database;
     const key = { sellerId, feedbackId };
     const { attemptToken, status } = await reserveReviewReply(db, key);
-    if (!attemptToken) {
-      const needsCheck = status === 'needs_check';
-      throw new ConflictException({
-        code: needsCheck
-          ? 'WB_REPLY_CHECK_REQUIRED'
-          : 'WB_REPLY_ALREADY_RECORDED',
-        message: needsCheck
-          ? 'Check the status of the previous reply before sending again.'
-          : 'A reply is already recorded for this review.',
-      });
-    }
+    if (!attemptToken) throw blockedReply(status);
 
     try {
       await this.verifyReviewForReply(feedbackId, reviewVersion);

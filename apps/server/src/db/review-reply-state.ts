@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type {
   FeedbackAnswerStatus,
+  FeedbackReplyApproval,
   TrackedFeedbackAnswerStatus,
 } from '@wildberries-ops/contracts';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
-import { reviewReplyStates, reviews } from './schema.js';
+import { reviewReplyDeliveries, reviewReplyStates, reviews } from './schema.js';
 import {
   withWildberriesFeedbackCooldown,
   WildberriesFeedbackCooldownError,
@@ -36,13 +37,30 @@ async function lockReview(
   db: Pick<NodePgDatabase, 'select'>,
   { sellerId, feedbackId }: ReviewKey,
 ) {
-  await db
-    .select({ id: reviews.feedbackId })
+  const [review] = await db
+    .select({ inputHash: reviews.inputHash, draftStatus: reviews.draftStatus })
     .from(reviews)
     .where(
       and(eq(reviews.sellerId, sellerId), eq(reviews.feedbackId, feedbackId)),
     )
     .for('update');
+  return review;
+}
+
+async function lockReviewForSend(
+  db: Pick<ReplyDb, 'execute' | 'select'>,
+  key: ReviewKey,
+) {
+  // A manual send can start before sync has inserted the review row.
+  const lockKey = JSON.stringify([
+    'review-reply',
+    key.sellerId,
+    key.feedbackId,
+  ]);
+  await db.execute(
+    sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`,
+  );
+  return lockReview(db, key);
 }
 
 export async function recordAnsweredReview(
@@ -62,10 +80,98 @@ export async function recordAnsweredReview(
     .onConflictDoUpdate({ target: [...reviewKeyColumns], set: answered });
 }
 
+async function findReplyApproval(
+  db: Pick<ReplyDb, 'select'>,
+  sellerId: string,
+  approvalId: string,
+) {
+  const [delivery] = await db
+    .select()
+    .from(reviewReplyDeliveries)
+    .where(
+      and(
+        eq(reviewReplyDeliveries.sellerId, sellerId),
+        eq(reviewReplyDeliveries.approvalId, approvalId),
+      ),
+    );
+  return delivery;
+}
+
+function replayReplyApproval(
+  existing: typeof reviewReplyDeliveries.$inferSelect,
+  feedbackId: string,
+  { text, reviewVersion }: FeedbackReplyApproval,
+) {
+  if (
+    existing.feedbackId !== feedbackId ||
+    existing.approvedText !== text ||
+    existing.reviewVersion !== reviewVersion
+  ) {
+    return { outcome: 'approval_conflict' } as const;
+  }
+  return { outcome: 'accepted', deliveryId: existing.approvalId } as const;
+}
+
+export function queueReviewReply(
+  db: Pick<ReplyDb, 'transaction'>,
+  key: ReviewKey,
+  approval: FeedbackReplyApproval,
+) {
+  return db.transaction(async (tx) => {
+    // Serialize approval, manual send reservations, and review changes.
+    const review = await lockReviewForSend(tx, key);
+    const { approvalId, reviewVersion, text } = approval;
+    const existing = await findReplyApproval(tx, key.sellerId, approvalId);
+    if (existing)
+      return replayReplyApproval(existing, key.feedbackId, approval);
+    if (!review) return { outcome: 'missing_review' } as const;
+
+    const [reply] = await tx
+      .select({ status: reviewReplyStates.status })
+      .from(reviewReplyStates)
+      .where(replyKey(key));
+    if (reply && reply.status !== 'open') {
+      return { outcome: 'blocked', status: reply.status } as const;
+    }
+    if (review.draftStatus === 'skipped') {
+      return { outcome: 'blocked', status: 'answered' } as const;
+    }
+    if (review.inputHash !== reviewVersion) {
+      return { outcome: 'review_changed' } as const;
+    }
+
+    // The active delivery is also the reservation against another send.
+    const [delivery] = await tx
+      .insert(reviewReplyDeliveries)
+      .values({ ...key, approvalId, reviewVersion, approvedText: text })
+      .onConflictDoNothing()
+      .returning({ deliveryId: reviewReplyDeliveries.approvalId });
+    if (delivery) return { outcome: 'accepted', ...delivery } as const;
+
+    // Another review uses a different row lock but can race on the approval ID.
+    const raced = await findReplyApproval(tx, key.sellerId, approvalId);
+    return raced
+      ? replayReplyApproval(raced, key.feedbackId, approval)
+      : ({ outcome: 'blocked', status: 'queued' } as const);
+  });
+}
+
 export async function reserveReviewReply(db: ReplyDb, key: ReviewKey) {
   return db.transaction(async (tx) => {
-    // Share the lock used by draft completion before changing reply state.
-    await lockReview(tx, key);
+    // Share the locks used by approval and draft completion.
+    await lockReviewForSend(tx, key);
+    const [queued] = await tx
+      .select({ approvalId: reviewReplyDeliveries.approvalId })
+      .from(reviewReplyDeliveries)
+      .where(
+        and(
+          eq(reviewReplyDeliveries.sellerId, key.sellerId),
+          eq(reviewReplyDeliveries.feedbackId, key.feedbackId),
+          isNull(reviewReplyDeliveries.completedAt),
+        ),
+      );
+    if (queued) return { attemptToken: null, status: 'queued' as const };
+
     const attemptToken = randomUUID();
     const reservation = {
       status: 'needs_check' as const,

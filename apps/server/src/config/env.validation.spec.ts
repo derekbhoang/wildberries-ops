@@ -23,6 +23,7 @@ describe('envSchema', () => {
       REVIEW_RESCAN_INTERVAL_MINUTES: 360,
       REVIEW_RESCAN_REQUEST_INTERVAL_MINUTES: 1,
       REVIEW_DRAFT_WORKER_ENABLED: false,
+      REVIEW_REPLY_APPROVALS_ENABLED: false,
     });
   });
 

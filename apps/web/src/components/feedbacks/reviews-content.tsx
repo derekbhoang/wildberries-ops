@@ -119,13 +119,19 @@ function ReviewCard({ review }: { review: FeedbackWithSavedDraft }) {
         )}
       </footer>
 
-      <ReplyComposer
-        feedbackId={review.id}
-        reviewVersion={review.reviewVersion}
-        replyStatus={review.replyStatus}
-        savedDraft={review.savedDraft}
-        generateDraftAction={generateFeedbackDraftAction}
-      />
+      {review.replyStatus === "queued" ? (
+        <p role="status" className="text-sm text-muted-foreground">
+          Reply queued for delivery.
+        </p>
+      ) : (
+        <ReplyComposer
+          feedbackId={review.id}
+          reviewVersion={review.reviewVersion}
+          replyStatus={review.replyStatus}
+          savedDraft={review.savedDraft}
+          generateDraftAction={generateFeedbackDraftAction}
+        />
+      )}
     </article>
   );
 }

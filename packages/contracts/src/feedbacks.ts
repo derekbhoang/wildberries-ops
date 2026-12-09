@@ -46,8 +46,17 @@ export const feedbackAnswerSubmissionSchema = feedbackAnswerSchema.extend({
 
 export type FeedbackAnswerSubmission = z.infer<typeof feedbackAnswerSubmissionSchema>;
 
+export const feedbackReplyApprovalSchema = feedbackAnswerSchema.extend({
+  approvalId: z.uuid(),
+  reviewVersion: reviewVersionSchema,
+});
+
+export type FeedbackReplyApproval = z.infer<typeof feedbackReplyApprovalSchema>;
+export type FeedbackReplyApprovalResult = { deliveryId: string };
+
 export const reviewReplyStatusSchema = z.enum([
   "open",
+  "queued",
   "needs_check",
   "submitted",
   "answered",

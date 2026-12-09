@@ -14,8 +14,11 @@ import {
 import {
   feedbackAnswerSubmissionSchema,
   feedbackIdSchema,
+  feedbackReplyApprovalSchema,
   type FeedbackAnswerResult,
   type FeedbackAnswerSubmission,
+  type FeedbackReplyApproval,
+  type FeedbackReplyApprovalResult,
   type FeedbacksPageWithDrafts,
   type TrackedFeedbackAnswerStatus,
 } from '@wildberries-ops/contracts';
@@ -50,6 +53,15 @@ export class FeedbacksController {
     body: FeedbackAnswerSubmission,
   ): Promise<FeedbackAnswerResult> {
     return this.replies.send(id, body);
+  }
+
+  @Post(':id/answer/approve')
+  @HttpCode(HttpStatus.ACCEPTED)
+  approve(
+    @Param('id', { schema: feedbackIdSchema }) id: string,
+    @Body({ schema: feedbackReplyApprovalSchema }) body: FeedbackReplyApproval,
+  ): Promise<FeedbackReplyApprovalResult> {
+    return this.replies.approve(id, body);
   }
 
   @Get(':id/answer')

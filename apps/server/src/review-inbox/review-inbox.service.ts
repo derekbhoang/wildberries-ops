@@ -11,14 +11,34 @@ import {
   type Feedback,
   type FeedbackWithSavedDraft,
   type ReviewInboxPage,
+  type ReviewReplyStatus,
 } from '@wildberries-ops/contracts';
-import { and, desc, eq, inArray, isNull, ne, or } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, isNull, ne, or } from 'drizzle-orm';
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import type { Env } from '../config/env.validation.js';
-import { reviewReplyStates, reviews, reviewSyncState } from '../db/schema.js';
+import {
+  reviewReplyDeliveries,
+  reviewReplyStates,
+  reviews,
+  reviewSyncState,
+} from '../db/schema.js';
 import { toReviewDraftInputs } from '../feedback-drafts/review-draft-inputs.js';
 import type { FeedbacksQuery } from '../wildberries/feedbacks-query.schema.js';
+
+const activeDeliveryForReview = and(
+  eq(reviewReplyDeliveries.sellerId, reviews.sellerId),
+  eq(reviewReplyDeliveries.feedbackId, reviews.feedbackId),
+  isNull(reviewReplyDeliveries.completedAt),
+);
+
+function inboxReplyStatus(
+  status: typeof reviewReplyStates.$inferSelect.status | null | undefined,
+  activeApprovalId: string | null | undefined,
+): ReviewReplyStatus | undefined {
+  if (activeApprovalId && (!status || status === 'open')) return 'queued';
+  return status ?? undefined;
+}
 
 @Injectable()
 export class ReviewInboxService implements OnApplicationShutdown {
@@ -68,12 +88,18 @@ export class ReviewInboxService implements OnApplicationShutdown {
             feedbackId: reviews.feedbackId,
             inputHash: reviews.inputHash,
             draftText: reviews.draftText,
+            draftStatus: reviews.draftStatus,
+            activeApprovalId: reviewReplyDeliveries.approvalId,
           })
           .from(reviews)
+          .leftJoin(reviewReplyDeliveries, activeDeliveryForReview)
           .where(
             and(
               eq(reviews.sellerId, sellerId),
-              eq(reviews.draftStatus, 'ready'),
+              or(
+                eq(reviews.draftStatus, 'ready'),
+                isNotNull(reviewReplyDeliveries.approvalId),
+              ),
               inArray(reviews.feedbackId, ids),
             ),
           ),
@@ -91,17 +117,20 @@ export class ReviewInboxService implements OnApplicationShutdown {
           ),
       ]);
 
-      const drafts = new Map(rows.map((row) => [row.feedbackId, row]));
+      const inboxRows = new Map(rows.map((row) => [row.feedbackId, row]));
       const replyStatuses = new Map(
         statuses.map(({ feedbackId, status }) => [feedbackId, status]),
       );
       return versionedFeedbacks.map((feedback) => {
         const id = feedback.id.trim();
-        const replyStatus = replyStatuses.get(id);
+        const saved = inboxRows.get(id);
+        const replyStatus = inboxReplyStatus(
+          replyStatuses.get(id),
+          saved?.activeApprovalId,
+        );
         const item = replyStatus ? { ...feedback, replyStatus } : feedback;
-        const saved = drafts.get(id);
         if (
-          !saved ||
+          saved?.draftStatus !== 'ready' ||
           (replyStatus && replyStatus !== 'open') ||
           saved.inputHash !== feedback.reviewVersion
         ) {
@@ -132,7 +161,11 @@ export class ReviewInboxService implements OnApplicationShutdown {
     const { rows, lastSuccessAt } = await db.transaction(
       async (tx) => {
         const rows = await tx
-          .select({ review: reviews, replyStatus: reviewReplyStates.status })
+          .select({
+            review: reviews,
+            replyStatus: reviewReplyStates.status,
+            activeApprovalId: reviewReplyDeliveries.approvalId,
+          })
           .from(reviews)
           .leftJoin(
             reviewReplyStates,
@@ -141,6 +174,7 @@ export class ReviewInboxService implements OnApplicationShutdown {
               eq(reviewReplyStates.feedbackId, reviews.feedbackId),
             ),
           )
+          .leftJoin(reviewReplyDeliveries, activeDeliveryForReview)
           .where(
             and(
               eq(reviews.sellerId, sellerId),
@@ -164,30 +198,33 @@ export class ReviewInboxService implements OnApplicationShutdown {
     );
 
     return reviewInboxPageSchema.parse({
-      feedbacks: rows.slice(0, take).map(({ review: row, replyStatus }) => ({
-        id: row.feedbackId,
-        text: row.reviewText,
-        pros: row.pros,
-        cons: row.cons,
-        productValuation: row.rating,
-        userName: row.reviewerName,
-        orderStatus: row.orderStatus,
-        createdDate: row.createdAt.toISOString(),
-        productDetails:
-          row.productNmId === null
-            ? null
-            : {
-                nmId: row.productNmId,
-                productName: row.productName,
-                size: row.productSize,
-              },
-        reviewVersion: row.inputHash,
-        replyStatus: replyStatus ?? 'open',
-        draft:
-          row.draftStatus === 'ready'
-            ? { status: 'ready', text: row.draftText }
-            : { status: row.draftStatus },
-      })),
+      feedbacks: rows
+        .slice(0, take)
+        .map(({ review: row, replyStatus, activeApprovalId }) => ({
+          id: row.feedbackId,
+          text: row.reviewText,
+          pros: row.pros,
+          cons: row.cons,
+          productValuation: row.rating,
+          userName: row.reviewerName,
+          orderStatus: row.orderStatus,
+          createdDate: row.createdAt.toISOString(),
+          productDetails:
+            row.productNmId === null
+              ? null
+              : {
+                  nmId: row.productNmId,
+                  productName: row.productName,
+                  size: row.productSize,
+                },
+          reviewVersion: row.inputHash,
+          replyStatus:
+            inboxReplyStatus(replyStatus, activeApprovalId) ?? 'open',
+          draft:
+            row.draftStatus === 'ready'
+              ? { status: 'ready', text: row.draftText }
+              : { status: row.draftStatus },
+        })),
       hasNext: rows.length > take,
       lastSuccessAt: lastSuccessAt?.toISOString() ?? null,
     });

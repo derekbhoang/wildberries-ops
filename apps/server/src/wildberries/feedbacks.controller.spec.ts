@@ -90,6 +90,23 @@ describe('FeedbacksController', () => {
     await app?.close();
   });
 
+  it('keeps queueing unavailable until reply approvals are configured', async () => {
+    await request(app.getHttpServer())
+      .post('/feedbacks/review-1/answer/approve')
+      .send({
+        approvalId: 'b70de2da-9df2-4829-8a6b-8a060d320931',
+        reviewVersion: 'a'.repeat(64),
+        text: 'Thank you for your review.',
+      })
+      .expect(503)
+      .expect(({ body }) => {
+        expect(body.code).toBe('REVIEW_REPLY_APPROVALS_UNAVAILABLE');
+      });
+
+    expect(getFeedbackForDraft).not.toHaveBeenCalled();
+    expect(answerFeedback).not.toHaveBeenCalled();
+  });
+
   it('returns JSON and supplies default pagination', async () => {
     await request(app.getHttpServer())
       .get('/feedbacks')
