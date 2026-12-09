@@ -57,6 +57,8 @@ export type FeedbackReplyApprovalResult = { deliveryId: string };
 export const reviewReplyStatusSchema = z.enum([
   "open",
   "queued",
+  "sending",
+  "awaiting_confirmation",
   "needs_check",
   "submitted",
   "answered",

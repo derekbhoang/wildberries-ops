@@ -13,7 +13,17 @@ import {
   type ReviewInboxPage,
   type ReviewReplyStatus,
 } from '@wildberries-ops/contracts';
-import { and, desc, eq, inArray, isNotNull, isNull, ne, or } from 'drizzle-orm';
+import {
+  and,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  ne,
+  or,
+  sql,
+} from 'drizzle-orm';
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import type { Env } from '../config/env.validation.js';
@@ -32,12 +42,23 @@ const activeDeliveryForReview = and(
   isNull(reviewReplyDeliveries.completedAt),
 );
 
+type ActiveDeliveryStatus = 'queued' | 'sending' | 'awaiting_confirmation';
+
+const activeDeliveryStatus = sql<ActiveDeliveryStatus | null>`
+  case
+    when ${reviewReplyDeliveries.approvalId} is null then null
+    when ${reviewReplyDeliveries.postStartedAt} is null then 'queued'
+    when ${reviewReplyDeliveries.leaseExpiresAt} > statement_timestamp() then 'sending'
+    else 'awaiting_confirmation'
+  end
+`;
+
 function inboxReplyStatus(
   status: typeof reviewReplyStates.$inferSelect.status | null | undefined,
-  activeApprovalId: string | null | undefined,
+  deliveryStatus: ActiveDeliveryStatus | null | undefined,
 ): ReviewReplyStatus | undefined {
-  if (activeApprovalId && (!status || status === 'open')) return 'queued';
-  return status ?? undefined;
+  if (status === 'submitted' || status === 'answered') return status;
+  return deliveryStatus ?? status ?? undefined;
 }
 
 @Injectable()
@@ -89,7 +110,7 @@ export class ReviewInboxService implements OnApplicationShutdown {
             inputHash: reviews.inputHash,
             draftText: reviews.draftText,
             draftStatus: reviews.draftStatus,
-            activeApprovalId: reviewReplyDeliveries.approvalId,
+            deliveryStatus: activeDeliveryStatus,
           })
           .from(reviews)
           .leftJoin(reviewReplyDeliveries, activeDeliveryForReview)
@@ -126,7 +147,7 @@ export class ReviewInboxService implements OnApplicationShutdown {
         const saved = inboxRows.get(id);
         const replyStatus = inboxReplyStatus(
           replyStatuses.get(id),
-          saved?.activeApprovalId,
+          saved?.deliveryStatus,
         );
         const item = replyStatus ? { ...feedback, replyStatus } : feedback;
         if (
@@ -164,7 +185,7 @@ export class ReviewInboxService implements OnApplicationShutdown {
           .select({
             review: reviews,
             replyStatus: reviewReplyStates.status,
-            activeApprovalId: reviewReplyDeliveries.approvalId,
+            deliveryStatus: activeDeliveryStatus,
           })
           .from(reviews)
           .leftJoin(
@@ -200,7 +221,7 @@ export class ReviewInboxService implements OnApplicationShutdown {
     return reviewInboxPageSchema.parse({
       feedbacks: rows
         .slice(0, take)
-        .map(({ review: row, replyStatus, activeApprovalId }) => ({
+        .map(({ review: row, replyStatus, deliveryStatus }) => ({
           id: row.feedbackId,
           text: row.reviewText,
           pros: row.pros,
@@ -218,8 +239,7 @@ export class ReviewInboxService implements OnApplicationShutdown {
                   size: row.productSize,
                 },
           reviewVersion: row.inputHash,
-          replyStatus:
-            inboxReplyStatus(replyStatus, activeApprovalId) ?? 'open',
+          replyStatus: inboxReplyStatus(replyStatus, deliveryStatus) ?? 'open',
           draft:
             row.draftStatus === 'ready'
               ? { status: 'ready', text: row.draftText }

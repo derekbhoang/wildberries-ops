@@ -1,6 +1,9 @@
 import "server-only";
 
-import type { FeedbackWithSavedDraft } from "@wildberries-ops/contracts";
+import type {
+  FeedbackWithSavedDraft,
+  ReviewReplyStatus,
+} from "@wildberries-ops/contracts";
 import Link from "next/link";
 import { Suspense } from "react";
 import { generateFeedbackDraftAction } from "@/app/actions/feedbacks";
@@ -38,7 +41,15 @@ function parsePage(value: SearchParams[string]): number | null {
     : null;
 }
 
+const deliveryMessages: Partial<Record<ReviewReplyStatus, string>> = {
+  queued: "Reply queued for delivery.",
+  sending: "Sending reply to Wildberries.",
+  awaiting_confirmation: "Waiting for Wildberries to confirm the reply.",
+};
+
 function ReviewCard({ review }: { review: FeedbackWithSavedDraft }) {
+  const deliveryMessage =
+    review.replyStatus && deliveryMessages[review.replyStatus];
   const product = review.productDetails;
   const size = product?.size?.trim();
   const userName = review.userName?.trim();
@@ -119,9 +130,9 @@ function ReviewCard({ review }: { review: FeedbackWithSavedDraft }) {
         )}
       </footer>
 
-      {review.replyStatus === "queued" ? (
+      {deliveryMessage ? (
         <p role="status" className="text-sm text-muted-foreground">
-          Reply queued for delivery.
+          {deliveryMessage}
         </p>
       ) : (
         <ReplyComposer

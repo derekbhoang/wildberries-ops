@@ -313,19 +313,29 @@ describe("Review inbox", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
-  it("shows the queued reply without a second send action", async () => {
-    fetchMock.mockReset();
-    fetchMock.mockResolvedValueOnce(
-      Response.json({
-        ...storedPage,
-        feedbacks: [{ ...storedReview, replyStatus: "queued" }],
-      }),
-    );
+  it.each([
+    { replyStatus: "queued", message: "Reply queued for delivery." },
+    { replyStatus: "sending", message: "Sending reply to Wildberries." },
+    {
+      replyStatus: "awaiting_confirmation",
+      message: "Waiting for Wildberries to confirm the reply.",
+    },
+  ])(
+    "shows $replyStatus without a second send action",
+    async ({ replyStatus, message }) => {
+      fetchMock.mockReset();
+      fetchMock.mockResolvedValueOnce(
+        Response.json({
+          ...storedPage,
+          feedbacks: [{ ...storedReview, replyStatus }],
+        }),
+      );
 
-    await renderInbox();
-    expect(screen.getByText("Reply queued for delivery.")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Send reply" })).toBeNull();
-  });
+      await renderInbox();
+      expect(screen.getByText(message)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Send reply" })).toBeNull();
+    },
+  );
 
   it("requires a status check for an uncertain submission after reopening the inbox", async () => {
     fetchMock.mockReset();

@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
-import type { Feedback } from '@wildberries-ops/contracts';
+import type { Feedback, ReviewReplyStatus } from '@wildberries-ops/contracts';
 import { and, eq, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
@@ -1055,6 +1055,17 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
     const replies = app.get(ReviewRepliesService);
     await replies.approve(liveReview.id, { approvalId, reviewVersion, text });
 
+    const inbox = app.get(ReviewInboxService);
+    const expectInboxStatus = async (replyStatus: ReviewReplyStatus) => {
+      const [stored, live] = await Promise.all([
+        inbox.list({ take: 1, skip: 0 }),
+        inbox.withInboxDetails([liveReview]),
+      ]);
+      const expected = [{ id: liveReview.id, replyStatus }];
+      expect(stored.feedbacks).toMatchObject(expected);
+      expect(live).toMatchObject(expected);
+    };
+
     const claims = await Promise.all([
       claimReviewReplyDelivery(db, sellerId),
       claimReviewReplyDelivery(db, sellerId),
@@ -1062,6 +1073,7 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
     expect(claims.filter((claim) => claim !== null)).toHaveLength(1);
     const original = claims[0] ?? claims[1];
     if (!original) throw new Error('Expected a worker to claim the approval.');
+    await expectInboxStatus('queued');
 
     await expireLease();
     await expect(
@@ -1100,8 +1112,10 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
       text,
     });
 
+    await expectInboxStatus('sending');
     await expireLease();
     await expect(claimReviewReplyDelivery(db, sellerId)).resolves.toBeNull();
+    await expectInboxStatus('awaiting_confirmation');
   });
 
   it('backfills legacy skipped reviews as answered for their seller', async () => {
