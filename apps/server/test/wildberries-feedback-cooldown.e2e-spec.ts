@@ -8,6 +8,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import type { Feedback } from '@wildberries-ops/contracts';
+import { and, eq, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Pool } from 'pg';
@@ -17,7 +18,15 @@ import {
   claimReviewDraft,
   finishReviewDraft,
 } from '../src/db/review-draft-lease.js';
-import { reviews, reviewSyncState } from '../src/db/schema.js';
+import {
+  claimReviewReplyDelivery,
+  markReviewReplyPostStarted,
+} from '../src/db/review-reply-state.js';
+import {
+  reviewReplyDeliveries,
+  reviews,
+  reviewSyncState,
+} from '../src/db/schema.js';
 import {
   rescanReviewPage,
   ReviewSyncRangeOverflowError,
@@ -29,6 +38,7 @@ import {
   WildberriesFeedbackCooldownError,
 } from '../src/db/wildberries-feedback-cooldown.js';
 import type { FeedbackDraftsService } from '../src/feedback-drafts/feedback-drafts.service.js';
+import { toReviewDraftInputs } from '../src/feedback-drafts/review-draft-inputs.js';
 import { ReviewDraftWorker } from '../src/feedback-drafts/review-draft-worker.js';
 import { ReviewInboxController } from '../src/review-inbox/review-inbox.controller.js';
 import { ReviewInboxService } from '../src/review-inbox/review-inbox.service.js';
@@ -950,6 +960,9 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
         review_version: reviewVersion,
         approved_at: expect.any(Date),
         completed_at: null,
+        lease_token: null,
+        lease_expires_at: null,
+        post_started_at: null,
       },
     ]);
     await pool.query(
@@ -967,6 +980,128 @@ describe.skipIf(!testDatabaseUrl)('Wildberries background review sync', () => {
     );
     expect(getFeedbackForDraft).not.toHaveBeenCalled();
     expect(answerFeedback).not.toHaveBeenCalled();
+  });
+
+  it('reclaims only unstarted deliveries and commits one POST start before sending', async () => {
+    const sellerId = randomUUID();
+    const approvalId = randomUUID();
+    const db = drizzle(pool);
+    const liveReview = {
+      id: 'approved-review',
+      productValuation: 5,
+      createdDate: new Date().toISOString(),
+      answer: null,
+    };
+    const reviewVersion = toReviewDraftInputs(liveReview).inputHash;
+    const text = 'Thank you for your review.';
+    await db.insert(reviews).values({
+      sellerId,
+      feedbackId: liveReview.id,
+      createdAt: new Date(liveReview.createdDate),
+      rating: liveReview.productValuation,
+      inputHash: reviewVersion,
+    });
+
+    const deliveryKey = and(
+      eq(reviewReplyDeliveries.sellerId, sellerId),
+      eq(reviewReplyDeliveries.approvalId, approvalId),
+    );
+    const expireLease = () =>
+      db
+        .update(reviewReplyDeliveries)
+        .set({ leaseExpiresAt: sql`clock_timestamp() - interval '1 second'` })
+        .where(deliveryKey);
+    const answerFeedback = vi.fn<WildberriesService['answerFeedback']>(
+      async () => {
+        const [delivery] = await db
+          .select()
+          .from(reviewReplyDeliveries)
+          .where(deliveryKey);
+        if (!delivery?.postStartedAt || !delivery.leaseExpiresAt) {
+          throw new Error(
+            'Expected the POST start and renewed lease to be committed.',
+          );
+        }
+        expect(
+          delivery.leaseExpiresAt.getTime() - delivery.postStartedAt.getTime(),
+        ).toBeGreaterThanOrEqual(59_000);
+        return { status: 'submitted' };
+      },
+    );
+    const fixture = await Test.createTestingModule({
+      providers: [
+        ReviewInboxService,
+        ReviewRepliesService,
+        {
+          provide: ConfigService,
+          useValue: new ConfigService<Env, true>({
+            DATABASE_URL: testDatabaseUrl,
+            WB_SELLER_ID: sellerId,
+            REVIEW_REPLY_APPROVALS_ENABLED: true,
+          }),
+        },
+        {
+          provide: WildberriesService,
+          useValue: {
+            getFeedbackForDraft: async () => liveReview,
+            answerFeedback,
+          },
+        },
+      ],
+    }).compile();
+    const app = fixture.createNestApplication();
+    onTestFinished(() => app.close());
+    await app.init();
+    const replies = app.get(ReviewRepliesService);
+    await replies.approve(liveReview.id, { approvalId, reviewVersion, text });
+
+    const claims = await Promise.all([
+      claimReviewReplyDelivery(db, sellerId),
+      claimReviewReplyDelivery(db, sellerId),
+    ]);
+    expect(claims.filter((claim) => claim !== null)).toHaveLength(1);
+    const original = claims[0] ?? claims[1];
+    if (!original) throw new Error('Expected a worker to claim the approval.');
+
+    await expireLease();
+    await expect(
+      markReviewReplyPostStarted(db, original, original.leaseToken),
+    ).resolves.toBe(false);
+    const claim = await claimReviewReplyDelivery(db, sellerId);
+    if (!claim)
+      throw new Error('Expected the expired delivery to be reclaimed.');
+    expect(claim.approvalId).toBe(original.approvalId);
+    expect(claim.leaseToken).not.toBe(original.leaseToken);
+    await expect(
+      markReviewReplyPostStarted(db, original, original.leaseToken),
+    ).resolves.toBe(false);
+    await expect(
+      markReviewReplyPostStarted(
+        db,
+        { ...claim, approvedText: 'Unapproved text.' },
+        claim.leaseToken,
+      ),
+    ).resolves.toBe(false);
+
+    await db
+      .update(reviewReplyDeliveries)
+      .set({ leaseExpiresAt: sql`clock_timestamp() + interval '15 seconds'` })
+      .where(deliveryKey);
+    const send = () =>
+      replies.sendApprovedReply(claim, (approval) =>
+        markReviewReplyPostStarted(db, approval, claim.leaseToken),
+      );
+    const outcomes = await Promise.all([send(), send()]);
+    expect(outcomes.map(({ status }) => status).sort()).toEqual([
+      'claim_lost',
+      'submitted',
+    ]);
+    expect(answerFeedback).toHaveBeenCalledExactlyOnceWith(liveReview.id, {
+      text,
+    });
+
+    await expireLease();
+    await expect(claimReviewReplyDelivery(db, sellerId)).resolves.toBeNull();
   });
 
   it('backfills legacy skipped reviews as answered for their seller', async () => {

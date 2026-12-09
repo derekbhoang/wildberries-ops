@@ -4,7 +4,7 @@ import type {
   FeedbackReplyApproval,
   TrackedFeedbackAnswerStatus,
 } from '@wildberries-ops/contracts';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, gt, isNull, ne, notExists, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { reviewReplyDeliveries, reviewReplyStates, reviews } from './schema.js';
 import {
@@ -18,6 +18,13 @@ type ReplyDb = Pick<
   'select' | 'insert' | 'update' | 'transaction' | 'execute'
 >;
 type ReviewKey = Pick<ReplyState, 'sellerId' | 'feedbackId'>;
+
+type ReviewReplyDelivery = Pick<
+  typeof reviewReplyDeliveries.$inferSelect,
+  'sellerId' | 'approvalId' | 'feedbackId' | 'reviewVersion' | 'approvedText'
+>;
+
+const deliveryLeaseDeadline = sql`clock_timestamp() + interval '60 seconds'`;
 
 const reviewKeyColumns = [
   reviewReplyStates.sellerId,
@@ -153,6 +160,98 @@ export function queueReviewReply(
     return raced
       ? replayReplyApproval(raced, key.feedbackId, approval)
       : ({ outcome: 'blocked', status: 'queued' } as const);
+  });
+}
+
+export async function claimReviewReplyDelivery(
+  db: Pick<ReplyDb, 'execute'>,
+  sellerId: string,
+) {
+  const { rows } = await db.execute<
+    ReviewReplyDelivery & { leaseToken: string }
+  >(sql`
+    with candidate as (
+      select seller_id, approval_id
+      from ${reviewReplyDeliveries}
+      where seller_id = ${sellerId}
+        and completed_at is null
+        and post_started_at is null
+        and (lease_expires_at is null or lease_expires_at <= clock_timestamp())
+      order by approved_at, approval_id
+      limit 1
+      for update skip locked
+    )
+    update ${reviewReplyDeliveries} as delivery
+    set lease_token = ${randomUUID()}, lease_expires_at = ${deliveryLeaseDeadline}
+    from candidate
+    where delivery.seller_id = candidate.seller_id
+      and delivery.approval_id = candidate.approval_id
+    returning delivery.seller_id as "sellerId",
+              delivery.approval_id as "approvalId",
+              delivery.feedback_id as "feedbackId",
+              delivery.review_version as "reviewVersion",
+              delivery.approved_text as "approvedText",
+              delivery.lease_token as "leaseToken"
+  `);
+
+  return rows[0] ?? null;
+}
+
+/** Use the pool-backed database to commit the marker before the POST. */
+export function markReviewReplyPostStarted(
+  db: Pick<ReplyDb, 'transaction'>,
+  approval: ReviewReplyDelivery,
+  leaseToken: string,
+): Promise<boolean> {
+  const deliveryKey = and(
+    eq(reviewReplyDeliveries.sellerId, approval.sellerId),
+    eq(reviewReplyDeliveries.approvalId, approval.approvalId),
+  );
+
+  return db.transaction(async (tx) => {
+    const review = await lockReviewForSend(tx, approval);
+    if (
+      !review ||
+      review.draftStatus === 'skipped' ||
+      review.inputHash !== approval.reviewVersion
+    ) {
+      return false;
+    }
+
+    // Check expiry after taking the delivery row lock.
+    const [locked] = await tx
+      .select({ id: reviewReplyDeliveries.approvalId })
+      .from(reviewReplyDeliveries)
+      .where(deliveryKey)
+      .for('update');
+    if (!locked) return false;
+
+    const [started] = await tx
+      .update(reviewReplyDeliveries)
+      .set({ postStartedAt: now, leaseExpiresAt: deliveryLeaseDeadline })
+      .where(
+        and(
+          deliveryKey,
+          eq(reviewReplyDeliveries.feedbackId, approval.feedbackId),
+          eq(reviewReplyDeliveries.approvedText, approval.approvedText),
+          eq(reviewReplyDeliveries.reviewVersion, approval.reviewVersion),
+          eq(reviewReplyDeliveries.leaseToken, leaseToken),
+          gt(reviewReplyDeliveries.leaseExpiresAt, now),
+          isNull(reviewReplyDeliveries.completedAt),
+          isNull(reviewReplyDeliveries.postStartedAt),
+          notExists(
+            tx
+              .select({ id: reviewReplyStates.feedbackId })
+              .from(reviewReplyStates)
+              .where(
+                and(replyKey(approval), ne(reviewReplyStates.status, 'open')),
+              ),
+          ),
+        ),
+      )
+      .returning({ id: reviewReplyDeliveries.approvalId });
+
+    return started !== undefined;
   });
 }
 

@@ -98,6 +98,9 @@ export const reviewReplyDeliveries = pgTable(
       .notNull()
       .defaultNow(),
     completedAt: timestamp('completed_at', { withTimezone: true }),
+    leaseToken: uuid('lease_token'),
+    leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+    postStartedAt: timestamp('post_started_at', { withTimezone: true }),
   },
   (table) => [
     primaryKey({ columns: [table.sellerId, table.approvalId] }),
