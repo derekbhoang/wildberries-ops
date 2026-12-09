@@ -22,10 +22,17 @@ import {
   reserveReviewReply,
   settleReviewReply,
 } from '../db/review-reply-state.js';
+import type { reviewReplyDeliveries } from '../db/schema.js';
+import { withWildberriesFeedbackCooldown } from '../db/wildberries-feedback-cooldown.js';
 import { toReviewDraftInputs } from '../feedback-drafts/review-draft-inputs.js';
 import { ReviewInboxService } from '../review-inbox/review-inbox.service.js';
 import type { FeedbacksQuery } from './feedbacks-query.schema.js';
 import { WildberriesService } from './wildberries.service.js';
+
+type ApprovedReply = Pick<
+  typeof reviewReplyDeliveries.$inferSelect,
+  'sellerId' | 'approvalId' | 'feedbackId' | 'reviewVersion' | 'approvedText'
+>;
 
 const definiteRejections = new Set([
   'WB_ACCESS_DENIED',
@@ -200,6 +207,52 @@ export class ReviewRepliesService {
 
     await settleReviewReply(db, key, attemptToken, 'submitted');
     return result;
+  }
+
+  async sendApprovedReply(
+    approval: ApprovedReply,
+    markSending: (approval: ApprovedReply) => Promise<boolean>,
+  ) {
+    const database = this.inbox.database;
+    if (
+      !database ||
+      database.sellerId !== approval.sellerId ||
+      !this.config.get('REVIEW_REPLY_APPROVALS_ENABLED', { infer: true })
+    ) {
+      throw new ServiceUnavailableException({
+        code: 'REVIEW_REPLY_APPROVALS_UNAVAILABLE',
+        message: 'Reply approvals are unavailable for this seller.',
+      });
+    }
+
+    return withWildberriesFeedbackCooldown(
+      database.db,
+      approval.sellerId,
+      async () => {
+        try {
+          await this.verifyReviewForReply(
+            approval.feedbackId,
+            approval.reviewVersion,
+          );
+        } catch (error) {
+          switch (errorCode(error)) {
+            case 'WB_REPLY_ALREADY_RECORDED':
+              return { status: 'already_answered' } as const;
+            case 'WB_REVIEW_CHANGED':
+              return { status: 'review_changed' } as const;
+            default:
+              throw error;
+          }
+        }
+
+        if (!(await markSending(approval))) {
+          return { status: 'claim_lost' } as const;
+        }
+        return this.wildberries.answerFeedback(approval.feedbackId, {
+          text: approval.approvedText,
+        });
+      },
+    );
   }
 
   private async verifyReviewForReply(
